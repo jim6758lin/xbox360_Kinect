@@ -2342,12 +2342,6 @@ impl KinectTiltApp {
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
-                        "gesture_handsup",
-                        "雙手舉高：",
-                        &mut self.config.gestures.on_hands_up,
-                    );
-                    gestures_changed |= gesture_action_row(
-                        ui,
                         "gesture_hands_on_head",
                         "雙手抱頭：",
                         &mut self.config.gestures.on_hands_on_head,

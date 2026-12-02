@@ -75,7 +75,7 @@ impl GestureAction {
             (GestureAction::Particles(ParticleKind::Sparkle), "特效：閃耀星星"),
             (GestureAction::Particles(ParticleKind::ThumbsUp), "特效：按讚圖示"),
             (GestureAction::LightningStrike, "特效：從天而降落雷"),
-            (GestureAction::EnergySword, "特效：右手發光長劍 (5秒)"),
+            (GestureAction::EnergySword, "特效：右手發光長劍 (10秒)"),
             (GestureAction::PlaqueHaoBangBang, "特效：掉落「好棒棒」扁額"),
             (GestureAction::VolumeUp, "系統：音量調大"),
             (GestureAction::VolumeDown, "系統：音量調小"),
@@ -176,6 +176,32 @@ fn vec3_dist(a: Vector4, b: Vector4) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
+/// 更新需持續維持的動作計時器（允許 250ms 內短暫骨架抖動或遮擋不重置計時）
+fn check_hold_with_grace(
+    condition: bool,
+    since: &mut Option<Instant>,
+    last_seen: &mut Instant,
+    last_fired: &mut Instant,
+    now: Instant,
+    hold_dur: Duration,
+    cooldown_dur: Duration,
+) -> bool {
+    if condition {
+        *last_seen = now;
+        let start = since.get_or_insert(now);
+        if now.duration_since(*start) >= hold_dur
+            && now.duration_since(*last_fired) >= cooldown_dur
+        {
+            *last_fired = now;
+            *since = None;
+            return true;
+        }
+    } else if since.is_some() && now.duration_since(*last_seen) > Duration::from_millis(250) {
+        *since = None;
+    }
+    false
+}
+
 /// 執行系統媒體／音量控制熱鍵（透過 Win32 `SendInput`）
 pub fn trigger_system_key_action(action: GestureAction) {
     let (vk, repeat) = match action {
@@ -231,20 +257,18 @@ pub struct GestureRecognizer {
     wave_window_start: Instant,
     last_wave_at: Instant,
 
-    // 雙手舉高追蹤狀態
-    hands_up_since: Option<Instant>,
-    last_hands_up_at: Instant,
-
     // 雙手抱頭（落雷）追蹤狀態
     hands_on_head_since: Option<Instant>,
     last_hands_on_head_at: Instant,
 
     // 右手舉起呈 90 度（發光長劍）追蹤狀態
     right_arm_90_since: Option<Instant>,
+    right_arm_90_last_seen: Instant,
     last_right_arm_90_at: Instant,
 
     // 右手敬禮（好棒棒扁額）追蹤狀態
     salute_since: Option<Instant>,
+    salute_last_seen: Instant,
     last_salute_at: Instant,
 
     // 自訂姿勢追蹤狀態（索引對應 GestureSettings::custom_poses）
@@ -264,13 +288,13 @@ impl GestureRecognizer {
             wave_reversals: 0,
             wave_window_start: past,
             last_wave_at: past,
-            hands_up_since: None,
-            last_hands_up_at: past,
             hands_on_head_since: None,
             last_hands_on_head_at: past,
             right_arm_90_since: None,
+            right_arm_90_last_seen: past,
             last_right_arm_90_at: past,
             salute_since: None,
+            salute_last_seen: past,
             last_salute_at: past,
             pose_hold_since: Vec::new(),
             pose_last_fired: Vec::new(),
@@ -337,25 +361,7 @@ impl GestureRecognizer {
             self.wave_reversals = 0;
         }
 
-        // 3. 雙手舉高偵測：雙手同時高於頭頂持續 0.4 秒
-        let both_up =
-            skel.hand_left.y > skel.head.y + 0.05 && skel.hand_right.y > skel.head.y + 0.05;
-        if both_up {
-            let since = self.hands_up_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(400)
-                && now.duration_since(self.last_hands_up_at) >= Duration::from_millis(2500)
-            {
-                self.last_hands_up_at = now;
-                self.hands_up_since = None;
-                if settings.on_hands_up != GestureAction::None {
-                    fired.push(("雙手舉高 (Hands Up)".to_string(), settings.on_hands_up));
-                }
-            }
-        } else {
-            self.hands_up_since = None;
-        }
-
-        // 4. 雙手抱頭偵測：雙手接近頭部兩側且手肘張開寬於雙手，停留 0.25 秒
+        // 3. 雙手抱頭偵測：雙手接近頭部兩側且手肘張開寬於雙手，停留 0.25 秒（已移除雙手舉高避免衝突）
         let dist_lh = vec3_dist(skel.hand_left, skel.head);
         let dist_rh = vec3_dist(skel.hand_right, skel.head);
         let elbow_span = vec3_dist(skel.elbow_left, skel.elbow_right);
@@ -380,7 +386,7 @@ impl GestureRecognizer {
             self.hands_on_head_since = None;
         }
 
-        // 5. 右手舉起呈約 90 度（小臂與大臂夾角約 60°~120°）且左手不可舉起，停留 2 秒：召喚發光長劍
+        // 4. 右手舉起呈約 90 度（小臂與大臂夾角約 60°~120°）且左手不可舉起，停留 2 秒（含 250ms 骨架防抖寬限）：召喚 10 秒發光長劍
         let ux = skel.shoulder_right.x - skel.elbow_right.x;
         let uy = skel.shoulder_right.y - skel.elbow_right.y;
         let uz = skel.shoulder_right.z - skel.elbow_right.z;
@@ -395,39 +401,35 @@ impl GestureRecognizer {
             && skel.hand_right.y > skel.elbow_right.y + 0.08
             && skel.elbow_right.y >= skel.shoulder_right.y - 0.14
             && cos_elbow.abs() <= 0.50;
-        if arm_90 {
-            let since = self.right_arm_90_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(2000)
-                && now.duration_since(self.last_right_arm_90_at) >= Duration::from_millis(5200)
-            {
-                self.last_right_arm_90_at = now;
-                self.right_arm_90_since = None;
-                if settings.on_right_arm_90 != GestureAction::None {
-                    fired.push(("右手90度舉起".to_string(), settings.on_right_arm_90));
-                }
-            }
-        } else {
-            self.right_arm_90_since = None;
+        if check_hold_with_grace(
+            arm_90,
+            &mut self.right_arm_90_since,
+            &mut self.right_arm_90_last_seen,
+            &mut self.last_right_arm_90_at,
+            now,
+            Duration::from_millis(2000),
+            Duration::from_millis(10200),
+        ) && settings.on_right_arm_90 != GestureAction::None
+        {
+            fired.push(("右手90度舉起".to_string(), settings.on_right_arm_90));
         }
 
-        // 6. 右手摸額頭敬禮偵測：右手接近頭部、小臂與大臂夾角小於 45°（cos > 0.7071）、左手不可舉起，停留 2 秒
+        // 5. 右手摸額頭敬禮偵測：右手接近頭部額頭區、小臂折向頭部（肘角 < 60°，cos > 0.50）、左手不可舉起，停留 2 秒（含 250ms 骨架防抖寬限）
         let salute = left_hand_down
-            && dist_rh < 0.28
-            && skel.hand_right.y >= skel.head.y - 0.10
-            && cos_elbow > 0.7071;
-        if salute {
-            let since = self.salute_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(2000)
-                && now.duration_since(self.last_salute_at) >= Duration::from_millis(3500)
-            {
-                self.last_salute_at = now;
-                self.salute_since = None;
-                if settings.on_salute != GestureAction::None {
-                    fired.push(("右手敬禮".to_string(), settings.on_salute));
-                }
-            }
-        } else {
-            self.salute_since = None;
+            && dist_rh < 0.38
+            && skel.hand_right.y >= skel.head.y - 0.14
+            && cos_elbow > 0.50;
+        if check_hold_with_grace(
+            salute,
+            &mut self.salute_since,
+            &mut self.salute_last_seen,
+            &mut self.last_salute_at,
+            now,
+            Duration::from_millis(2000),
+            Duration::from_millis(3500),
+        ) && settings.on_salute != GestureAction::None
+        {
+            fired.push(("右手敬禮".to_string(), settings.on_salute));
         }
 
         // 7. 自訂靜態姿勢比對（餘弦相似度 >= 0.90 停留 0.35 秒）
@@ -556,11 +558,11 @@ impl ParticleSystem {
         self.spawn_burst(ParticleKind::Sparkle, 10);
     }
 
-    /// 召喚右手發光長劍（持續 5 秒，跟隨拳頭動作揮動）
+    /// 召喚右手發光長劍（持續 10 秒，跟隨拳頭動作揮動）
     pub fn trigger_sword(&mut self) {
         self.sword = Some(EnergySwordEffect {
             age: 0.0,
-            lifetime: 5.0,
+            lifetime: 10.0,
             last_hand_px: (420.0, 310.0),
             last_dir: (-0.35, -0.94),
             trail: Vec::new(),
