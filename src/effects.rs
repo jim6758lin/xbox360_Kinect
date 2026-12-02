@@ -191,22 +191,49 @@ impl EffectsProcessor {
         }
     }
 
-    /// 更新最新一幀前景去背遮罩（640x480，0=背景, 255=前景），並套用自適應時間平滑 (EMA) 消除邊緣閃爍
+    /// 更新最新一幀前景去背遮罩（640x480，0=背景, 255=前景），先執行空間去噪再套用抗閃爍死區與時間平滑 (EMA)
     pub fn set_depth_mask(&mut self, mask: &[u8]) {
-        if mask.len() == VCAM_WIDTH * VCAM_HEIGHT {
-            match self.depth_mask.as_mut() {
-                Some(buf) => {
-                    for (prev, &curr) in buf.iter_mut().zip(mask.iter()) {
-                        let diff = (*prev as i32 - curr as i32).abs();
-                        // 動作幅度大時快速跟隨，靜止邊緣時加強平滑抑制抖動
-                        let alpha = if diff > 45 { 0.65 } else { 0.35 };
-                        *prev = (*prev as f32 * (1.0 - alpha) + curr as f32 * alpha)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                    }
-                }
-                None => self.depth_mask = Some(mask.to_vec()),
+        let total = VCAM_WIDTH * VCAM_HEIGHT;
+        if mask.len() != total {
+            return;
+        }
+
+        // 1. 先對輸入遮罩做 5 點十字空間濾波至 mask_blur_tmp，消除 Kinect/AI 單點 0↔255 噪點
+        let w = VCAM_WIDTH;
+        let h = VCAM_HEIGHT;
+        for y in 0..h {
+            let row = y * w;
+            let y_up = y.saturating_sub(1) * w;
+            let y_dn = (y + 1).min(h - 1) * w;
+            for x in 0..w {
+                let xl = x.saturating_sub(1);
+                let xr = (x + 1).min(w - 1);
+                let c = mask[row + x] as u32;
+                let sum = c * 2
+                    + mask[y_up + x] as u32
+                    + mask[y_dn + x] as u32
+                    + mask[row + xl] as u32
+                    + mask[row + xr] as u32;
+                self.mask_blur_tmp[row + x] = (sum / 6) as u8;
             }
+        }
+
+        // 2. 套用時間穩定死區 (Deadzone) 與自適應 EMA：微小抖動直接鎖定凍結，大幅動作才快速跟隨
+        match self.depth_mask.as_mut() {
+            Some(buf) => {
+                for (prev, &curr) in buf.iter_mut().zip(self.mask_blur_tmp.iter()) {
+                    let diff = (*prev as i32 - curr as i32).abs();
+                    if diff < 18 {
+                        // 死區內保持原值，徹底消除靜止邊緣閃爍
+                        continue;
+                    }
+                    let alpha = if diff > 85 { 0.58 } else { 0.28 };
+                    *prev = (*prev as f32 * (1.0 - alpha) + curr as f32 * alpha)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+            None => self.depth_mask = Some(self.mask_blur_tmp.clone()),
         }
     }
 
@@ -410,7 +437,7 @@ impl EffectsProcessor {
                                 let dg = rgba[sp + 1] as f32 - cg;
                                 let db = rgba[sp + 2] as f32 - cb;
                                 let color_sq = dr * dr + dg * dg + db * db;
-                                let weight = 1.0 / (1.0 + color_sq * 0.0018);
+                                let weight = 1.0 / (1.0 + color_sq * 0.0012);
                                 w_sum += weight;
                                 m_sum += weight * (self.mask_blur_tmp[sy * w + sx] as f32 / 255.0);
                             }
