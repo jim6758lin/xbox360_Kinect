@@ -212,6 +212,65 @@ impl VirtualCameraSession {
     }
 }
 
+/// 僅列舉目前系統中已存在的 Media Foundation 與 DirectShow 視訊裝置（不啟動新虛擬鏡頭）
+pub fn enumerate_existing_cameras() -> Result<(), String> {
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let com_init = com_hr.is_ok();
+    unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| format!("MFStartup: {}", e))?;
+    }
+
+    {
+        let mut attr_opt: Option<IMFAttributes> = None;
+        unsafe {
+            MFCreateAttributes(&mut attr_opt, 1).map_err(|e| format!("MFCreateAttributes: {}", e))?;
+        }
+        let attrs = attr_opt.ok_or("MFCreateAttributes 回傳空值")?;
+        unsafe {
+            attrs
+                .SetGUID(
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                )
+                .map_err(|e| format!("SetGUID: {}", e))?;
+        }
+
+        let mut devices_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        unsafe {
+            MFEnumDeviceSources(&attrs, &mut devices_ptr, &mut count)
+                .map_err(|e| format!("MFEnumDeviceSources: {}", e))?;
+        }
+        println!("[MF] 目前系統偵測到 {} 台視訊裝置：", count);
+        let slice = if count > 0 && !devices_ptr.is_null() {
+            unsafe { std::slice::from_raw_parts_mut(devices_ptr, count as usize) }
+        } else {
+            &mut []
+        };
+        for (idx, dev_opt) in slice.iter_mut().enumerate() {
+            if let Some(dev) = dev_opt.take() {
+                let name = read_attr_string(&dev, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+                    .unwrap_or_else(|| "<無名稱>".to_string());
+                println!("  - [{}] {}", idx, name);
+            }
+        }
+        if !devices_ptr.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(devices_ptr as *const _));
+            }
+        }
+        probe_directshow_cameras();
+    }
+
+    unsafe {
+        let _ = MFShutdown();
+        if com_init {
+            CoUninitialize();
+        }
+    }
+    Ok(())
+}
+
 /// 模擬 Chromium 的 Media Foundation 鏡頭列舉與 `IMFSourceReader` 探測流程，找出瀏覽器看不到鏡頭的根因
 pub fn diagnose_mf_enumeration() -> Result<(), String> {
     let session = VirtualCameraSession::start()?;

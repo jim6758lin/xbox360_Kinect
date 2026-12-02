@@ -6,7 +6,10 @@
 use kinect_tilt::kinect::{
     describe_hresult, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime, KinectSensor, S_OK,
 };
-use kinect_tilt::vcam::{VirtualCameraSession, diagnose_mf_enumeration, registered_vcam_dll_path};
+use kinect_tilt::vcam::{
+    VirtualCameraSession, diagnose_mf_enumeration, enumerate_existing_cameras,
+    registered_vcam_dll_path,
+};
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -28,6 +31,15 @@ fn main() -> ExitCode {
     }
     if command == "vcam-status" {
         return match cmd_vcam_status() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[錯誤] {}", e);
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if command == "vcam-enum" {
+        return match enumerate_existing_cameras() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[錯誤] {}", e);
