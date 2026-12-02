@@ -7,9 +7,7 @@ use crate::stream::VirtualCamMediaStream;
 use crate::{dec_object_count, inc_object_count, vcam_log};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use windows::Win32::Foundation::{
-    E_INVALIDARG, E_NOTIMPL, E_POINTER, ERROR_SET_NOT_FOUND, S_OK,
-};
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, ERROR_SET_NOT_FOUND, S_OK};
 use windows::Win32::Media::KernelStreaming::{
     IKsControl, IKsControl_Impl, KSCAMERAPROFILE_Legacy, KSIDENTIFIER,
 };
@@ -335,10 +333,10 @@ impl IMFMediaSourceEx_Impl for VirtualCamMediaSource_Impl {
         Ok(stream_obj.stream_attributes())
     }
 
-    /// 本來源使用軟體 CPU 緩衝區，回傳 `E_NOTIMPL` 通知 FrameServer 不需建立 D3D 紋理管線
+    /// 接受 FrameServer 呼叫但不強制依賴 D3D 紋理（避免部分客戶端因 E_NOTIMPL 中斷初始化）
     fn SetD3DManager(&self, _pmanager: Option<&IUnknown>) -> Result<()> {
-        vcam_log("MediaSource::SetD3DManager -> E_NOTIMPL (CPU buffer mode)");
-        Err(E_NOTIMPL.into())
+        vcam_log("MediaSource::SetD3DManager -> S_OK");
+        Ok(())
     }
 }
 

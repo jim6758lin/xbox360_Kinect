@@ -27,10 +27,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_STREAM_STATE, MF_STREAM_STATE_PAUSED,
-    MF_STREAM_STATE_RUNNING, MF_STREAM_STATE_STOPPED, MFCreateAttributes, MFCreateEventQueue,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateStreamDescriptor,
-    MFGetSystemTime, MFMediaType_Video, MFSampleExtension_Token, MFVideoFormat_NV12,
-    MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MF_STREAM_STATE_RUNNING, MF_STREAM_STATE_STOPPED, MFCreate2DMediaBuffer, MFCreateAttributes,
+    MFCreateEventQueue, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateStreamDescriptor, MFGetSystemTime, MFMediaType_Video, MFSampleExtension_Token,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
 };
 use windows::core::{ComObject, GUID, HRESULT, IUnknown, Interface, PROPVARIANT, Result, implement};
 
@@ -251,7 +251,7 @@ impl VirtualCamMediaStream {
         subtype == MFVideoFormat_RGB32
     }
 
-    /// 依據目前 RGBA8 緩衝區建立一個 Media Foundation `IMFSample`（支援 NV12 或 RGB32）
+    /// 依據目前 RGBA8 緩衝區建立一個 Media Foundation `IMFSample`（NV12 使用 2D 緩衝區相容 IMF2DBuffer）
     fn build_video_sample(&self, rgba: &[u8], use_rgb32: bool) -> Result<IMFSample> {
         let byte_len = if use_rgb32 {
             RGBA_FRAME_BYTES
@@ -259,7 +259,16 @@ impl VirtualCamMediaStream {
             NV12_FRAME_BYTES
         };
 
-        let buffer: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(byte_len as u32)? };
+        // NV12 優先使用 MFCreate2DMediaBuffer，同時提供 IMFMediaBuffer 與 IMF2DBuffer 介面給 FrameServer / Chromium
+        let buffer: IMFMediaBuffer = if use_rgb32 {
+            unsafe { MFCreateMemoryBuffer(byte_len as u32)? }
+        } else {
+            let fourcc_nv12 = u32::from_le_bytes(*b"NV12");
+            unsafe {
+                MFCreate2DMediaBuffer(VCAM_WIDTH as u32, VCAM_HEIGHT as u32, fourcc_nv12, false)
+                    .or_else(|_| MFCreateMemoryBuffer(byte_len as u32))?
+            }
+        };
         let mut raw_ptr: *mut u8 = std::ptr::null_mut();
         unsafe {
             buffer.Lock(&mut raw_ptr, None, None)?;
