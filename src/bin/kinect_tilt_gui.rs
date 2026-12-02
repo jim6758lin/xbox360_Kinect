@@ -2495,14 +2495,20 @@ impl KinectTiltApp {
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_clap",
-                        "拍手 (Clap)：",
+                        "拍手：",
                         &mut self.config.gestures.on_clap,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
-                        "gesture_wave",
+                        "gesture_wave_right",
                         "右手揮手：",
                         &mut self.config.gestures.on_wave_right,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_wave_left",
+                        "左手揮手：",
+                        &mut self.config.gestures.on_wave_left,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
@@ -2513,21 +2519,46 @@ impl KinectTiltApp {
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_hands_on_head",
-                        "雙手抱頭：",
+                        "雙手碰頭：",
                         &mut self.config.gestures.on_hands_on_head,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
+                        "gesture_right_hand_head",
+                        "右手碰頭：",
+                        &mut self.config.gestures.on_right_hand_head,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_left_hand_head",
+                        "左手碰頭：",
+                        &mut self.config.gestures.on_left_hand_head,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
                         "gesture_right_arm_90",
-                        "右手90度舉起：",
+                        "右手高舉：",
                         &mut self.config.gestures.on_right_arm_90,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
-                        "gesture_salute",
-                        "左手敬禮：",
-                        &mut self.config.gestures.on_salute,
+                        "gesture_left_arm_up",
+                        "左手高舉：",
+                        &mut self.config.gestures.on_left_arm_up,
                     );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("💾 儲存目前手勢設定 (成為下次預設)")
+                            .clicked()
+                        {
+                            gestures_changed = true;
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.last_gesture_event =
+                                    "✓ 已儲存所有手勢綁定為下次啟動預設值".to_string();
+                            }
+                        }
+                    });
                 });
             });
 
