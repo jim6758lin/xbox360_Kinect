@@ -27,7 +27,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    HICON, ICONINFO, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
     TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
@@ -338,8 +338,12 @@ fn run_tray_message_loop(
         );
     }
 
-    // 建立並掛載系統匣圖示
-    let hicon = unsafe { create_tray_icon() };
+    // 優先載入執行檔內嵌的精美圖示資源 (ID=1)，若無則退回動態繪製圖示
+    let hicon_res = unsafe { LoadIconW(hinstance, PCWSTR(1usize as *const u16)) }.ok();
+    let (hicon, owns_icon) = match hicon_res {
+        Some(ic) => (Some(ic), false),
+        None => (unsafe { create_tray_icon() }, true),
+    };
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -369,8 +373,10 @@ fn run_tray_message_loop(
         }
         unregister_all_hotkeys(hwnd);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        if let Some(ic) = hicon {
-            let _ = DestroyIcon(ic);
+        if owns_icon {
+            if let Some(ic) = hicon {
+                let _ = DestroyIcon(ic);
+            }
         }
         drop(Box::from_raw(ctx_ptr));
     }

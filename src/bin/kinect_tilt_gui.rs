@@ -13,6 +13,10 @@ use eframe::egui;
 use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
 };
+use kinect_tilt::gestures::{
+    CustomPose, GestureAction, GestureRecognizer, GestureSettings, ParticleKind, ParticleSystem,
+    extract_pose_feature, trigger_system_key_action,
+};
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
     KinectSensor, Vector4,
@@ -41,6 +45,7 @@ const SLIDER_DEBOUNCE: Duration = Duration::from_millis(320);
 enum ControlTab {
     Camera,
     Effects,
+    Gestures,
 }
 
 /// 攝影機視訊來源選項
@@ -86,6 +91,7 @@ struct AppConfig {
     global_hotkeys_enabled: bool,
     presets: Vec<AnglePreset>,
     effects: EffectSettings,
+    gestures: GestureSettings,
 }
 
 impl Default for AppConfig {
@@ -112,6 +118,7 @@ impl Default for AppConfig {
                 },
             ],
             effects: EffectSettings::default(),
+            gestures: GestureSettings::default(),
         }
     }
 }
@@ -150,6 +157,9 @@ enum WorkerCommand {
     SetAngle(i32),
     SetAutoTilt(bool),
     UpdateEffects(EffectSettings),
+    UpdateGestures(GestureSettings),
+    SpawnParticles(ParticleKind),
+    CaptureCustomPoseFeature,
     CaptureBackground,
     ClearBackground,
     LoadCustomBg(String),
@@ -168,6 +178,8 @@ struct SharedState {
     has_captured_bg: bool,
     bg_load_status: String,
     head_offset_deg: Option<f32>,
+    last_gesture_event: String,
+    captured_pose_feature: Option<[f32; 15]>,
     actual_angle: Option<i32>,
     target_angle: Option<i32>,
     accelerometer: Option<Vector4>,
@@ -190,6 +202,8 @@ impl Default for SharedState {
             has_captured_bg: false,
             bg_load_status: String::new(),
             head_offset_deg: None,
+            last_gesture_event: String::new(),
+            captured_pose_feature: None,
             actual_angle: None,
             target_angle: None,
             accelerometer: None,
@@ -203,13 +217,21 @@ impl Default for SharedState {
     }
 }
 
-/// 程式進入點：初始化視窗設定與啟動 `eframe`
+/// 程式進入點：初始化視窗設定、自訂標題列圖示與啟動 `eframe`
 fn main() -> eframe::Result<()> {
+    let icon_rgba = include_bytes!(concat!(env!("OUT_DIR"), "/icon_64.rgba")).to_vec();
+    let icon_data = egui::IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Kinect 360 Studio — 通用虛擬鏡頭、即時特效與仰角控制")
-            .with_inner_size([1080.0, 690.0])
-            .with_min_inner_size([900.0, 580.0]),
+            .with_title("Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效")
+            .with_icon(Arc::new(icon_data))
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([920.0, 580.0]),
         ..Default::default()
     };
 
@@ -337,15 +359,18 @@ fn discover_sources(kinect_runtime: Option<&KinectRuntime>) -> Vec<VideoSourceOp
     sources
 }
 
-/// 啟動專責管理攝影機來源、`EffectsProcessor` 與 `VirtualCameraSession` 的背景執行緒
+/// 啟動專責管理攝影機來源、`EffectsProcessor`、手勢粒子與 `VirtualCameraSession` 的背景執行緒
+#[allow(clippy::too_many_arguments)]
 fn spawn_capture_worker(
     ctx: egui::Context,
     shared: Arc<Mutex<SharedState>>,
     mirror_flag: Arc<AtomicBool>,
     initial_effects: EffectSettings,
+    initial_gestures: GestureSettings,
     auto_start_vcam: bool,
     initial_auto_tilt: bool,
     rx: Receiver<WorkerCommand>,
+    ui_action_tx: Sender<TrayAction>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         // 嘗試載入 Kinect10.dll；若另一台電腦沒有安裝 Kinect SDK，也完全不會報錯，自動使用一般 Webcam
@@ -354,7 +379,10 @@ fn spawn_capture_worker(
         let mut active_capture: Option<ActiveCapture<'_>> = None;
         let mut vcam: Option<VirtualCameraSession> = None;
         let mut effects = initial_effects;
+        let mut gestures = initial_gestures;
         let mut processor = EffectsProcessor::new();
+        let mut recognizer = GestureRecognizer::new();
+        let mut particles = ParticleSystem::new();
 
         // 若設定中已有自訂背景圖片路徑，啟動時先預載
         if !effects.custom_bg_path.trim().is_empty() {
@@ -499,6 +527,27 @@ fn spawn_capture_worker(
                     WorkerCommand::UpdateEffects(new_effects) => {
                         effects = new_effects;
                     }
+                    WorkerCommand::UpdateGestures(new_gestures) => {
+                        gestures = new_gestures;
+                    }
+                    WorkerCommand::SpawnParticles(kind) => {
+                        particles.spawn_burst(kind, 12);
+                    }
+                    WorkerCommand::CaptureCustomPoseFeature => {
+                        let feat = if let Some(ActiveCapture::Kinect(s)) = active_capture.as_ref() {
+                            s.read_primary_skeleton().map(|sk| extract_pose_feature(&sk))
+                        } else {
+                            None
+                        };
+                        if let Ok(mut st) = shared.lock() {
+                            st.captured_pose_feature = feat;
+                            if feat.is_none() {
+                                st.last_gesture_event =
+                                    "錄製失敗：未偵測到完整上半身骨架，請面向 Kinect".to_string();
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
                     WorkerCommand::CaptureBackground => {
                         capture_bg_next_frame = true;
                     }
@@ -630,6 +679,7 @@ fn spawn_capture_worker(
 
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
+                    particles.update_and_render(&mut local_rgba);
 
                     if let Some(session) = vcam.as_ref() {
                         session.push_rgba_frame(&local_rgba);
@@ -665,9 +715,48 @@ fn spawn_capture_worker(
                 }
             }
 
-            // 僅在 Kinect 連線時讀取頭部追焦偏移與每 500ms 輪詢仰角與加速度計
+            // 僅在 Kinect 連線時讀取骨架進行追焦與手勢觸發，每 500ms 輪詢仰角與加速度計
             if let Some(ActiveCapture::Kinect(s)) = active_capture.as_mut() {
-                let head_offset = s.read_head_pitch_offset_deg();
+                let skel_opt = s.read_primary_skeleton();
+                let head_offset = skel_opt.map(|sk| sk.head.y.atan2(sk.head.z).to_degrees());
+
+                // 1. 處理手勢與自訂姿勢識別
+                if let Some(skel) = skel_opt.as_ref() {
+                    let triggered = recognizer.update(skel, &gestures);
+                    for (g_name, action) in triggered {
+                        match action {
+                            GestureAction::None => {}
+                            GestureAction::Particles(kind) => {
+                                particles.spawn_burst(kind, 14);
+                            }
+                            GestureAction::VolumeUp
+                            | GestureAction::VolumeDown
+                            | GestureAction::VolumeMute
+                            | GestureAction::MediaPlayPause => {
+                                trigger_system_key_action(action);
+                            }
+                            GestureAction::ToggleAwayMask => {
+                                let _ = ui_action_tx.send(TrayAction::ToggleAwayMask);
+                            }
+                            GestureAction::NextStyleFilter => {
+                                let all = StyleFilter::all_with_labels();
+                                let cur_idx = all
+                                    .iter()
+                                    .position(|(f, _)| *f == effects.style_filter)
+                                    .unwrap_or(0);
+                                let next_filter = all[(cur_idx + 1) % all.len()].0;
+                                effects.style_filter = next_filter;
+                            }
+                        }
+                        if let Ok(mut st) = shared.lock() {
+                            st.last_gesture_event =
+                                format!("已觸發「{}」→ {}", g_name, action.label());
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+
+                // 2. 處理自動追焦仰角 (Auto-Tilt)
                 if auto_tilt && pending_angle.is_none() {
                     if let Some(offset) = head_offset {
                         if offset.abs() > 4.5 {
@@ -859,6 +948,9 @@ struct KinectTiltApp {
     vcam_dll_registered: Option<String>,
     last_reg_check: Instant,
     reg_launch_error: Option<String>,
+    new_pose_name: String,
+    new_pose_action: GestureAction,
+    pose_record_deadline: Option<Instant>,
 }
 
 impl KinectTiltApp {
@@ -868,18 +960,20 @@ impl KinectTiltApp {
         let shared = Arc::new(Mutex::new(SharedState::default()));
         let mirror_flag = Arc::new(AtomicBool::new(config.mirror_horizontal));
         let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (tray_tx, tray_rx) = mpsc::channel();
 
         let worker_handle = spawn_capture_worker(
             ctx.clone(),
             Arc::clone(&shared),
             Arc::clone(&mirror_flag),
             config.effects.clone(),
+            config.gestures.clone(),
             config.auto_start_vcam,
             config.auto_tilt_enabled,
             cmd_rx,
+            tray_tx.clone(),
         );
 
-        let (tray_tx, tray_rx) = mpsc::channel();
         let tray_controller =
             TrayController::start(ctx, tray_tx, config.global_hotkeys_enabled);
 
@@ -903,6 +997,9 @@ impl KinectTiltApp {
             vcam_dll_registered: registered_vcam_dll_path(),
             last_reg_check: Instant::now(),
             reg_launch_error: None,
+            new_pose_name: "自訂手勢 1".to_string(),
+            new_pose_action: GestureAction::VolumeUp,
+            pose_record_deadline: None,
         }
     }
 
@@ -912,6 +1009,14 @@ impl KinectTiltApp {
         self.slider_angle = clamped;
         self.slider_dirty_since = None;
         let _ = self.cmd_tx.send(WorkerCommand::SetAngle(clamped));
+    }
+
+    /// 將最新手勢設定同步給背景處理管線並寫入設定檔
+    fn sync_gestures(&mut self) {
+        let _ = self
+            .cmd_tx
+            .send(WorkerCommand::UpdateGestures(self.config.gestures.clone()));
+        save_config(&self.config);
     }
 
     /// 將最新特效設定同步給背景處理管線並寫入設定檔
@@ -1297,18 +1402,19 @@ impl KinectTiltApp {
         has_captured_bg: bool,
         bg_load_status: &str,
         head_offset_deg: Option<f32>,
+        last_gesture_event: &str,
         actual_angle: Option<i32>,
         accelerometer: Option<Vector4>,
         motor_moving: bool,
         cooldown_remaining: f32,
     ) {
-        // 頂部分頁切換列
+        // 頂部三頁切換列
         ui.horizontal(|ui| {
-            let tab_w = (ui.available_width() - 10.0) * 0.5;
+            let tab_w = (ui.available_width() - 20.0) / 3.0;
             if ui
                 .add_sized(
-                    [tab_w, 32.0],
-                    egui::Button::new(egui::RichText::new("來源與仰角").strong())
+                    [tab_w, 30.0],
+                    egui::Button::new(egui::RichText::new("來源/仰角").strong())
                         .selected(self.active_tab == ControlTab::Camera),
                 )
                 .clicked()
@@ -1317,13 +1423,23 @@ impl KinectTiltApp {
             }
             if ui
                 .add_sized(
-                    [tab_w, 32.0],
-                    egui::Button::new(egui::RichText::new("特效與虛擬背景").strong())
+                    [tab_w, 30.0],
+                    egui::Button::new(egui::RichText::new("特效/背景").strong())
                         .selected(self.active_tab == ControlTab::Effects),
                 )
                 .clicked()
             {
                 self.active_tab = ControlTab::Effects;
+            }
+            if ui
+                .add_sized(
+                    [tab_w, 30.0],
+                    egui::Button::new(egui::RichText::new("手勢/粒子").strong())
+                        .selected(self.active_tab == ControlTab::Gestures),
+                )
+                .clicked()
+            {
+                self.active_tab = ControlTab::Gestures;
             }
         });
 
@@ -1347,6 +1463,7 @@ impl KinectTiltApp {
             ControlTab::Effects => {
                 self.ui_effects_tab(ui, is_kinect, has_captured_bg, bg_load_status)
             }
+            ControlTab::Gestures => self.ui_gestures_tab(ui, is_kinect, last_gesture_event),
         });
     }
 
@@ -2070,6 +2187,220 @@ impl KinectTiltApp {
             self.sync_effects();
         }
     }
+
+    /// 分頁 3：Phase 8 浮動粒子試放、Kinect 動態手勢與自訂姿勢錄製
+    fn ui_gestures_tab(&mut self, ui: &mut egui::Ui, is_kinect: bool, last_gesture_event: &str) {
+        // --- 區塊 1：一鍵試放浮動粒子特效（通用於 Kinect 與一般 Webcam） ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.strong(egui::RichText::new("互動粒子特效 (全來源通用)").size(14.5));
+                ui.label(
+                    egui::RichText::new("點擊按鈕立即從畫面底部飄起特效圖示，通話對方也會看到！")
+                        .size(11.5)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add_space(4.0);
+                let btn_w = (ui.available_width() - 10.0) * 0.5;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("👏 拍手掌聲"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::SpawnParticles(ParticleKind::Clap));
+                    }
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("❤️ 漂浮愛心"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::SpawnParticles(ParticleKind::Heart));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("✨ 閃耀星星"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::SpawnParticles(ParticleKind::Sparkle));
+                    }
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("👍 按讚圖示"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::SpawnParticles(ParticleKind::ThumbsUp));
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // --- 區塊 2：Kinect 內建動態手勢綁定 ---
+        let mut gestures_changed = false;
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(is_kinect, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(egui::RichText::new("Kinect 骨架手勢觸發").size(14.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .checkbox(&mut self.config.gestures.enabled, "啟用")
+                                .changed()
+                            {
+                                gestures_changed = true;
+                            }
+                        });
+                    });
+
+                    if !is_kinect {
+                        ui.label(
+                            egui::RichText::new("ℹ 手勢識別需使用 Xbox 360 Kinect 3D 骨架感測器")
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(251, 191, 36)),
+                        );
+                    } else if !last_gesture_event.is_empty() {
+                        ui.label(
+                            egui::RichText::new(last_gesture_event)
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_clap",
+                        "拍手 (Clap)：",
+                        &mut self.config.gestures.on_clap,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_wave",
+                        "右手揮手：",
+                        &mut self.config.gestures.on_wave_right,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_handsup",
+                        "雙手舉高：",
+                        &mut self.config.gestures.on_hands_up,
+                    );
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // --- 區塊 3：自訂靜態姿勢錄製（Pose Recorder） ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(is_kinect, |ui| {
+                    ui.strong(egui::RichText::new("自訂姿勢錄製 (Pose Recorder)").size(14.5));
+                    ui.label(
+                        egui::RichText::new("設定動作名稱與觸發事件，點錄製後於 3 秒內擺好姿勢")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("名稱：");
+                        ui.add_sized(
+                            [130.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.new_pose_name),
+                        );
+                    });
+
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "new_pose_action",
+                        "觸發事件：",
+                        &mut self.new_pose_action,
+                    );
+
+                    ui.add_space(4.0);
+                    if let Some(deadline) = self.pose_record_deadline {
+                        let rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_secs_f32();
+                        ui.label(
+                            egui::RichText::new(format!("⏱ 請擺好姿勢... {:.1} 秒後擷取", rem))
+                                .strong()
+                                .color(egui::Color32::from_rgb(251, 191, 36)),
+                        );
+                    } else if ui
+                        .add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::Button::new(
+                                egui::RichText::new("開始 3 秒倒數錄製新姿勢").strong(),
+                            )
+                            .fill(egui::Color32::from_rgb(37, 99, 235)),
+                        )
+                        .clicked()
+                    {
+                        self.pose_record_deadline = Some(Instant::now() + Duration::from_secs(3));
+                    }
+
+                    if !self.config.gestures.custom_poses.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new("已儲存的自訂姿勢").size(12.5));
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, pose) in self.config.gestures.custom_poses.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("• {} → {}", pose.name, pose.action.label()));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("刪").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        if let Some(idx) = remove_idx {
+                            self.config.gestures.custom_poses.remove(idx);
+                            gestures_changed = true;
+                        }
+                    }
+                });
+            });
+
+        if gestures_changed {
+            self.sync_gestures();
+        }
+    }
+}
+
+/// 繪製單一「手勢名稱 + 觸發動作下拉選單」輔助列
+fn gesture_action_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    action: &mut GestureAction,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(title);
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(ui.available_width())
+            .selected_text(action.label())
+            .show_ui(ui, |ui| {
+                for (opt, label) in GestureAction::all_with_labels() {
+                    if ui.selectable_label(*action == *opt, *label).clicked() {
+                        *action = *opt;
+                        changed = true;
+                    }
+                }
+            });
+    });
+    changed
 }
 
 /// 繪製未開啟預覽畫面時的深色提示卡片
@@ -2119,6 +2450,8 @@ impl eframe::App for KinectTiltApp {
             has_captured_bg,
             bg_load_status,
             head_offset_deg,
+            last_gesture_event,
+            captured_pose_feature,
             actual_angle,
             accelerometer,
             motor_moving,
@@ -2126,7 +2459,7 @@ impl eframe::App for KinectTiltApp {
             fps,
             last_msg,
         ) = {
-            if let Ok(st) = self.shared.lock() {
+            if let Ok(mut st) = self.shared.lock() {
                 let cd = st
                     .cooldown_until
                     .and_then(|until| until.checked_duration_since(Instant::now()))
@@ -2141,6 +2474,8 @@ impl eframe::App for KinectTiltApp {
                     st.has_captured_bg,
                     st.bg_load_status.clone(),
                     st.head_offset_deg,
+                    st.last_gesture_event.clone(),
+                    st.captured_pose_feature.take(),
                     st.actual_angle,
                     st.accelerometer,
                     st.motor_moving,
@@ -2158,6 +2493,8 @@ impl eframe::App for KinectTiltApp {
                     false,
                     String::new(),
                     None,
+                    String::new(),
+                    None,
                     None,
                     None,
                     false,
@@ -2167,6 +2504,32 @@ impl eframe::App for KinectTiltApp {
                 )
             }
         };
+
+        // 若背景剛完成自訂姿勢骨架擷取，立即加入清單並同步存檔
+        if let Some(feat) = captured_pose_feature {
+            let clean_name = self.new_pose_name.trim();
+            let pose_name = if clean_name.is_empty() {
+                format!("自訂姿勢 {}", self.config.gestures.custom_poses.len() + 1)
+            } else {
+                clean_name.to_string()
+            };
+            self.config.gestures.custom_poses.push(CustomPose {
+                name: pose_name,
+                feature: feat,
+                action: self.new_pose_action,
+            });
+            self.sync_gestures();
+        }
+
+        // 處理 3 秒倒數姿勢錄製
+        if let Some(deadline) = self.pose_record_deadline {
+            if Instant::now() >= deadline {
+                self.pose_record_deadline = None;
+                let _ = self.cmd_tx.send(WorkerCommand::CaptureCustomPoseFeature);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
 
         let is_connected = conn == ConnectionState::Connected;
         let is_kinect = selected_source.as_ref().is_some_and(|s| s.is_kinect());
@@ -2234,6 +2597,7 @@ impl eframe::App for KinectTiltApp {
                     has_captured_bg,
                     &bg_load_status,
                     head_offset_deg,
+                    &last_gesture_event,
                     actual_angle,
                     accelerometer,
                     motor_moving,

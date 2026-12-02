@@ -78,8 +78,28 @@ const NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT: u32 = 0x0000_0004;
 /// 骨架關節點數量
 const NUI_SKELETON_POSITION_COUNT: usize = 20;
 
-/// 頭部關節點索引（`NUI_SKELETON_POSITION_HEAD`）
+/// 上半身關節點索引（取自 NuiSensor.h）
+const NUI_SKELETON_POSITION_SHOULDER_CENTER: usize = 2;
 const NUI_SKELETON_POSITION_HEAD: usize = 3;
+const NUI_SKELETON_POSITION_SHOULDER_LEFT: usize = 4;
+const NUI_SKELETON_POSITION_ELBOW_LEFT: usize = 5;
+const NUI_SKELETON_POSITION_HAND_LEFT: usize = 7;
+const NUI_SKELETON_POSITION_SHOULDER_RIGHT: usize = 8;
+const NUI_SKELETON_POSITION_ELBOW_RIGHT: usize = 9;
+const NUI_SKELETON_POSITION_HAND_RIGHT: usize = 11;
+
+/// 上半身 3D 骨架快照（供 Phase 8 手勢與姿勢辨識引擎使用）
+#[derive(Debug, Clone, Copy)]
+pub struct SkeletonSnapshot {
+    pub head: Vector4,
+    pub shoulder_center: Vector4,
+    pub shoulder_left: Vector4,
+    pub shoulder_right: Vector4,
+    pub elbow_left: Vector4,
+    pub elbow_right: Vector4,
+    pub hand_left: Vector4,
+    pub hand_right: Vector4,
+}
 
 /// 單幀最多追蹤骨架插槽數
 const NUI_SKELETON_COUNT: usize = 6;
@@ -660,8 +680,8 @@ impl<'a> KinectSensor<'a> {
         ok
     }
 
-    /// 讀取距離鏡頭最近之使用者的頭部垂直仰角偏差（單位：度，正值代表頭偏高需抬頭）
-    pub fn read_head_pitch_offset_deg(&self) -> Option<f32> {
+    /// 讀取距離鏡頭最近之使用者的上半身 3D 骨架快照（供頭部追焦與手勢引擎共用）
+    pub fn read_primary_skeleton(&self) -> Option<SkeletonSnapshot> {
         if !self.skeleton_enabled {
             return None;
         }
@@ -673,26 +693,39 @@ impl<'a> KinectSensor<'a> {
         }
 
         let mut best_z = f32::MAX;
-        let mut best_offset = None;
+        let mut best_skel: Option<SkeletonSnapshot> = None;
 
         for skel in &frame.skeleton_data {
-            // eTrackingState == 2 (NUI_SKELETON_TRACKED)
             if skel.e_tracking_state != 2 {
                 continue;
             }
-            // 確認頭部關節為已追蹤 (2) 或推論 (1)
             if skel.e_skeleton_position_tracking_state[NUI_SKELETON_POSITION_HEAD] == 0 {
                 continue;
             }
             let head = skel.skeleton_positions[NUI_SKELETON_POSITION_HEAD];
             if head.z > 0.3 && head.z < best_z {
                 best_z = head.z;
-                // 在 Kinect 空間中 +Y 向上、+Z 向前，atan2(y, z) 即為頭部相對鏡頭中心線的仰角偏差
-                best_offset = Some(head.y.atan2(head.z).to_degrees());
+                let pos = &skel.skeleton_positions;
+                best_skel = Some(SkeletonSnapshot {
+                    head,
+                    shoulder_center: pos[NUI_SKELETON_POSITION_SHOULDER_CENTER],
+                    shoulder_left: pos[NUI_SKELETON_POSITION_SHOULDER_LEFT],
+                    shoulder_right: pos[NUI_SKELETON_POSITION_SHOULDER_RIGHT],
+                    elbow_left: pos[NUI_SKELETON_POSITION_ELBOW_LEFT],
+                    elbow_right: pos[NUI_SKELETON_POSITION_ELBOW_RIGHT],
+                    hand_left: pos[NUI_SKELETON_POSITION_HAND_LEFT],
+                    hand_right: pos[NUI_SKELETON_POSITION_HAND_RIGHT],
+                });
             }
         }
 
-        best_offset
+        best_skel
+    }
+
+    /// 讀取距離鏡頭最近之使用者的頭部垂直仰角偏差（單位：度，正值代表頭偏高需抬頭）
+    pub fn read_head_pitch_offset_deg(&self) -> Option<f32> {
+        let skel = self.read_primary_skeleton()?;
+        Some(skel.head.y.atan2(skel.head.z).to_degrees())
     }
 
     /// 嘗試擷取下一張 640x480 彩色影像並轉為 RGBA8 格式寫入 `out_rgba`
