@@ -1,15 +1,16 @@
-//! Xbox 360 Kinect 俯仰角控制與 Windows 11 原生虛擬鏡頭工具（GUI 版）
+//! Xbox 360 Kinect 俯仰角控制、即時特效與 Windows 11 原生虛擬鏡頭工具（GUI 版）
 //!
 //! 使用 `eframe` / `egui` 建立輕量原生桌面視窗，透過獨立背景執行緒獨佔管理
 //! `Kinect10.dll` 與 Windows 11 `MFCreateVirtualCamera`，支援：
 //! - 即時 640x480 畫面預覽、鏡像翻轉與九宮格輔助線
-//! - 輸出 `Kinect 360 Studio Cam` 原生虛擬鏡頭給 LINE / Zoom / Meet / Teams / Win11 相機
+//! - 輸出 `Kinect 360 Studio Cam` 原生虛擬鏡頭（支援自動啟動）
+//! - Phase 4 即時特效：亮度／對比／飽和度／色溫、輕量柔膚美肌、一鍵暫離圖卡／毛玻璃／純黑遮罩
 //! - 視訊通話進行中隨時安全調整上下俯仰角（含防抖與 1.2 秒馬達冷卻保護）
-//! - 常用預設角度記憶與三軸加速度計水平儀
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
+use kinect_tilt::effects::{EffectSettings, EffectsProcessor, PrivacyMode};
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
     KinectSensor, Vector4,
@@ -31,6 +32,13 @@ const MOTOR_COOLDOWN: Duration = Duration::from_millis(1200);
 /// 滑桿拖曳後的防抖等待時間，避免滑動過程中反覆驅動馬達
 const SLIDER_DEBOUNCE: Duration = Duration::from_millis(320);
 
+/// 右側控制面板分頁
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlTab {
+    Camera,
+    Effects,
+}
+
 /// 單一常用角度預設項目
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AnglePreset {
@@ -40,10 +48,13 @@ struct AnglePreset {
 
 /// 持久化設定檔結構（儲存在執行檔同目錄的 `kinect_presets.json`）
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct AppConfig {
     mirror_horizontal: bool,
     show_grid: bool,
+    auto_start_vcam: bool,
     presets: Vec<AnglePreset>,
+    effects: EffectSettings,
 }
 
 impl Default for AppConfig {
@@ -51,6 +62,7 @@ impl Default for AppConfig {
         Self {
             mirror_horizontal: true,
             show_grid: true,
+            auto_start_vcam: true,
             presets: vec![
                 AnglePreset {
                     name: "坐姿".to_string(),
@@ -65,6 +77,7 @@ impl Default for AppConfig {
                     angle: 12,
                 },
             ],
+            effects: EffectSettings::default(),
         }
     }
 }
@@ -93,6 +106,7 @@ enum WorkerCommand {
     Connect,
     Release,
     SetAngle(i32),
+    UpdateEffects(EffectSettings),
     StartVirtualCam,
     StopVirtualCam,
     Shutdown,
@@ -137,9 +151,9 @@ impl Default for SharedState {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Xbox 360 Kinect Studio — 俯仰角控制與 Win11 原生虛擬鏡頭")
-            .with_inner_size([1040.0, 650.0])
-            .with_min_inner_size([860.0, 540.0]),
+            .with_title("Xbox 360 Kinect Studio — 虛擬鏡頭、特效與俯仰角控制")
+            .with_inner_size([1060.0, 670.0])
+            .with_min_inner_size([880.0, 560.0]),
         ..Default::default()
     };
 
@@ -244,18 +258,20 @@ fn load_config() -> AppConfig {
         .unwrap_or_default()
 }
 
-/// 將目前預設角度與檢視選項寫入本地設定檔
+/// 將目前預設角度、特效與檢視選項寫入本地設定檔
 fn save_config(cfg: &AppConfig) {
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let _ = std::fs::write(config_file_path(), json);
     }
 }
 
-/// 啟動專責管理 `Kinect10.dll` 與 `VirtualCameraSession` 的背景工作執行緒
+/// 啟動專責管理 `Kinect10.dll`、`EffectsProcessor` 與 `VirtualCameraSession` 的背景執行緒
 fn spawn_kinect_worker(
     ctx: egui::Context,
     shared: Arc<Mutex<SharedState>>,
     mirror_flag: Arc<AtomicBool>,
+    initial_effects: EffectSettings,
+    auto_start_vcam: bool,
     rx: Receiver<WorkerCommand>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -274,16 +290,24 @@ fn spawn_kinect_worker(
 
         let mut sensor: Option<KinectSensor<'_>> = None;
         let mut vcam: Option<VirtualCameraSession> = None;
+        let mut effects = initial_effects;
+        let mut processor = EffectsProcessor::new();
         let mut pending_angle: Option<i32> = None;
         let mut last_motor_move: Option<Instant> = None;
         let mut last_telemetry = Instant::now() - Duration::from_secs(10);
         let mut fps_window_start = Instant::now();
         let mut fps_frame_count: u32 = 0;
+        let mut frame_seq_counter: u64 = 0;
         let mut local_rgba: Vec<u8> = Vec::with_capacity(COLOR_WIDTH * COLOR_HEIGHT * 4);
 
         // 啟動時自動嘗試連線 Kinect
         if let Some(rt) = runtime.as_ref() {
             connect_sensor(rt, &mut sensor, &shared, &ctx);
+        }
+
+        // 若使用者啟用「自動啟動虛擬鏡頭」且 COM DLL 已註冊，立即自動掛載虛擬鏡頭
+        if auto_start_vcam && registered_vcam_dll_path().is_some() {
+            start_vcam_session(&mut vcam, &shared, &ctx);
         }
 
         loop {
@@ -305,7 +329,6 @@ fn spawn_kinect_worker(
                         fps_frame_count = 0;
                     }
                     WorkerCommand::Release => {
-                        // 立即關閉 Kinect 感測器並釋放 COM 資源
                         pending_angle = None;
                         sensor = None;
                         if let Ok(mut st) = shared.lock() {
@@ -314,7 +337,7 @@ fn spawn_kinect_worker(
                             st.target_angle = None;
                             st.fps = 0.0;
                             st.last_message =
-                                "已釋放 Kinect 實體裝置（若改用原生虛擬鏡頭則無需釋放）".to_string();
+                                "已釋放 Kinect 實體裝置（若使用原生虛擬鏡頭則無需釋放）".to_string();
                         }
                         ctx.request_repaint();
                     }
@@ -325,28 +348,12 @@ fn spawn_kinect_worker(
                             st.target_angle = Some(clamped);
                         }
                     }
+                    WorkerCommand::UpdateEffects(new_effects) => {
+                        effects = new_effects;
+                    }
                     WorkerCommand::StartVirtualCam => {
                         if vcam.is_none() {
-                            match VirtualCameraSession::start() {
-                                Ok(session) => {
-                                    let name = session.friendly_name();
-                                    vcam = Some(session);
-                                    if let Ok(mut st) = shared.lock() {
-                                        st.vcam_state = VCamState::Running;
-                                        st.vcam_message = format!(
-                                            "「{}」運作中 — 可在 LINE / Zoom / Meet / Teams 選擇此鏡頭！",
-                                            name
-                                        );
-                                    }
-                                }
-                                Err(err) => {
-                                    if let Ok(mut st) = shared.lock() {
-                                        st.vcam_state = VCamState::Error(err.clone());
-                                        st.vcam_message = err;
-                                    }
-                                }
-                            }
-                            ctx.request_repaint();
+                            start_vcam_session(&mut vcam, &shared, &ctx);
                         }
                     }
                     WorkerCommand::StopVirtualCam => {
@@ -358,7 +365,6 @@ fn spawn_kinect_worker(
                         ctx.request_repaint();
                     }
                     WorkerCommand::Shutdown => {
-                        // 離開程式前確保先停止虛擬鏡頭再釋放 Kinect 感測器
                         drop(vcam);
                         drop(sensor);
                         break;
@@ -409,12 +415,14 @@ fn spawn_kinect_worker(
                 }
             }
 
-            // 若已連線 Kinect，擷取最新 640x480 彩色畫面並同步推送至預覽與虛擬鏡頭
+            // 若已連線 Kinect，擷取最新 640x480 彩色畫面、套用即時特效並同步推送至預覽與虛擬鏡頭
             if let Some(s) = sensor.as_mut() {
                 let mirror = mirror_flag.load(Ordering::Relaxed);
                 match s.read_color_frame_rgba(33, mirror, &mut local_rgba) {
                     Ok(true) => {
-                        // 若已啟動 Windows 11 原生虛擬鏡頭，立即將處理後的影格寫入共享記憶體
+                        frame_seq_counter = frame_seq_counter.wrapping_add(1);
+                        processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
+
                         if let Some(session) = vcam.as_ref() {
                             session.push_rgba_frame(&local_rgba);
                         }
@@ -469,6 +477,31 @@ fn spawn_kinect_worker(
     })
 }
 
+/// 啟動虛擬鏡頭並更新共享狀態
+fn start_vcam_session(
+    vcam_slot: &mut Option<VirtualCameraSession>,
+    shared: &Arc<Mutex<SharedState>>,
+    ctx: &egui::Context,
+) {
+    match VirtualCameraSession::start() {
+        Ok(session) => {
+            let name = session.friendly_name();
+            *vcam_slot = Some(session);
+            if let Ok(mut st) = shared.lock() {
+                st.vcam_state = VCamState::Running;
+                st.vcam_message = format!("「{}」運作中 — 已同步套用即時特效！", name);
+            }
+        }
+        Err(err) => {
+            if let Ok(mut st) = shared.lock() {
+                st.vcam_state = VCamState::Error(err.clone());
+                st.vcam_message = err;
+            }
+        }
+    }
+    ctx.request_repaint();
+}
+
 /// 嘗試連線至第一個 Xbox 360 Kinect 並開啟 640x480 彩色預覽串流
 fn connect_sensor<'a>(
     runtime: &'a KinectRuntime,
@@ -517,7 +550,6 @@ fn connect_sensor<'a>(
         }
     };
 
-    // 開啟 640x480 彩色串流；若回傳 E_NUI_DEVICE_IN_USE 則提示目前被其他程式佔用
     if let Err((hr, msg)) = sensor.open_color_stream() {
         if let Ok(mut st) = shared.lock() {
             if hr == E_NUI_DEVICE_IN_USE {
@@ -543,7 +575,7 @@ fn connect_sensor<'a>(
         st.actual_angle = angle;
         st.target_angle = angle;
         st.accelerometer = acc;
-        st.last_message = "Kinect 已連線！可啟動右側「Win11 原生虛擬鏡頭」供會議與 LINE 使用".to_string();
+        st.last_message = "Kinect 已連線！預覽與虛擬鏡頭皆即時套用特效。".to_string();
     }
     ctx.request_repaint();
 }
@@ -555,6 +587,7 @@ struct KinectTiltApp {
     cmd_tx: Sender<WorkerCommand>,
     worker_handle: Option<JoinHandle<()>>,
     config: AppConfig,
+    active_tab: ControlTab,
     preview_texture: Option<egui::TextureHandle>,
     last_uploaded_seq: u64,
     slider_angle: i32,
@@ -578,6 +611,8 @@ impl KinectTiltApp {
             ctx,
             Arc::clone(&shared),
             Arc::clone(&mirror_flag),
+            config.effects.clone(),
+            config.auto_start_vcam,
             cmd_rx,
         );
 
@@ -587,6 +622,7 @@ impl KinectTiltApp {
             cmd_tx,
             worker_handle: Some(worker_handle),
             config,
+            active_tab: ControlTab::Camera,
             preview_texture: None,
             last_uploaded_seq: 0,
             slider_angle: 0,
@@ -599,12 +635,31 @@ impl KinectTiltApp {
         }
     }
 
-    /// 立即向背景執行緒送出設定角度指令（並同步更新滑桿顯示）
+    /// 立即向背景執行緒送出設定角度指令
     fn send_angle_now(&mut self, angle: i32) {
         let clamped = angle.clamp(ELEVATION_MIN, ELEVATION_MAX);
         self.slider_angle = clamped;
         self.slider_dirty_since = None;
         let _ = self.cmd_tx.send(WorkerCommand::SetAngle(clamped));
+    }
+
+    /// 將最新特效設定同步給背景處理管線並寫入設定檔
+    fn sync_effects(&mut self) {
+        let _ = self
+            .cmd_tx
+            .send(WorkerCommand::UpdateEffects(self.config.effects.clone()));
+        save_config(&self.config);
+    }
+
+    /// 切換「正常畫面 / 暫離圖卡」快速遮罩
+    fn toggle_away_mask(&mut self) {
+        self.config.effects.privacy_mode =
+            if self.config.effects.privacy_mode == PrivacyMode::Normal {
+                PrivacyMode::AwayCard
+            } else {
+                PrivacyMode::Normal
+            };
+        self.sync_effects();
     }
 
     /// 處理鍵盤快捷鍵（僅在沒有編輯輸入框時觸發）
@@ -614,7 +669,9 @@ impl KinectTiltApp {
         }
 
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::Space) {
+            if i.key_pressed(egui::Key::M) {
+                self.toggle_away_mask();
+            } else if i.key_pressed(egui::Key::Space) {
                 if is_connected {
                     let _ = self.cmd_tx.send(WorkerCommand::Release);
                 } else {
@@ -665,7 +722,7 @@ impl KinectTiltApp {
         }
     }
 
-    /// 繪製頂部狀態列（含 Kinect 狀態、虛擬鏡頭快速開關與釋放裝置鈕）
+    /// 繪製頂部狀態列（含 Kinect 狀態、一鍵暫離遮罩、虛擬鏡頭主開關）
     fn ui_top_bar(
         &mut self,
         ui: &mut egui::Ui,
@@ -719,7 +776,7 @@ impl KinectTiltApp {
                 if *conn == ConnectionState::Connected {
                     if ui
                         .button("釋放 Kinect")
-                        .on_hover_text("釋放實體 Kinect 裝置（若使用下方原生虛擬鏡頭則無需釋放）")
+                        .on_hover_text("釋放實體 Kinect 裝置（若使用原生虛擬鏡頭則無需釋放）")
                         .clicked()
                     {
                         let _ = self.cmd_tx.send(WorkerCommand::Release);
@@ -752,11 +809,31 @@ impl KinectTiltApp {
                     .fill(egui::Color32::from_rgb(52, 211, 153));
                     if ui
                         .add_enabled(self.vcam_dll_registered.is_some(), btn)
-                        .on_disabled_hover_text("請先點擊右側「註冊虛擬鏡頭元件」完成一次性管理員註冊")
+                        .on_disabled_hover_text("請先於右側完成一次性管理員註冊")
                         .clicked()
                     {
                         let _ = self.cmd_tx.send(WorkerCommand::StartVirtualCam);
                     }
+                }
+
+                // 一鍵暫離遮罩快捷按鈕（隨時可用，不限分頁）
+                let is_masked = self.config.effects.privacy_mode != PrivacyMode::Normal;
+                let mask_btn = if is_masked {
+                    egui::Button::new(
+                        egui::RichText::new("解除遮罩 (M)")
+                            .strong()
+                            .color(egui::Color32::BLACK),
+                    )
+                    .fill(egui::Color32::from_rgb(251, 191, 36))
+                } else {
+                    egui::Button::new("暫離遮罩 (M)")
+                };
+                if ui
+                    .add(mask_btn)
+                    .on_hover_text("一鍵切換暫離圖卡／恢復正常鏡頭畫面（快捷鍵：M）")
+                    .clicked()
+                {
+                    self.toggle_away_mask();
                 }
             });
         });
@@ -766,7 +843,12 @@ impl KinectTiltApp {
     fn ui_preview_panel(&mut self, ui: &mut egui::Ui, conn: &ConnectionState) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.strong(egui::RichText::new("即時畫面預覽 (640×480)").size(14.5));
+                let title = if self.config.effects.privacy_mode == PrivacyMode::Normal {
+                    "即時畫面預覽 (640×480 · 所見即所得)"
+                } else {
+                    "即時畫面預覽 (隱私遮罩啟用中)"
+                };
+                ui.strong(egui::RichText::new(title).size(14.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .checkbox(&mut self.config.show_grid, "九宮格輔助線")
@@ -809,8 +891,10 @@ impl KinectTiltApp {
                         egui::Color32::WHITE,
                     );
 
-                    // 繪製九宮格與中心十字構圖輔助線
-                    if self.config.show_grid {
+                    // 繪製九宮格與中心十字構圖輔助線（僅於正常畫面顯示，方便構圖對齊）
+                    if self.config.show_grid
+                        && self.config.effects.privacy_mode == PrivacyMode::Normal
+                    {
                         let grid_stroke = egui::Stroke::new(
                             1.0_f32,
                             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
@@ -875,9 +959,9 @@ impl KinectTiltApp {
         });
     }
 
-    /// 繪製右側控制面板：Win11 原生虛擬鏡頭、俯仰角控制、預設組與水平儀
+    /// 繪製右側分頁選單與對應控制面板
     #[allow(clippy::too_many_arguments)]
-    fn ui_control_panel(
+    fn ui_right_panel(
         &mut self,
         ui: &mut egui::Ui,
         is_connected: bool,
@@ -888,313 +972,528 @@ impl KinectTiltApp {
         motor_moving: bool,
         cooldown_remaining: f32,
     ) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // --- 區塊 0：Windows 11 原生虛擬鏡頭輸出控制 ---
-            egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(28, 32, 40))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(egui::RichText::new("Win11 原生虛擬鏡頭").size(15.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (txt, col) = match vcam_state {
-                                VCamState::Running => {
-                                    ("● 推流中", egui::Color32::from_rgb(52, 211, 153))
-                                }
-                                VCamState::Stopped => {
-                                    ("○ 待命", egui::Color32::from_rgb(156, 163, 175))
-                                }
-                                VCamState::Error(_) => {
-                                    ("● 錯誤", egui::Color32::from_rgb(248, 113, 113))
-                                }
-                            };
-                            ui.label(egui::RichText::new(txt).strong().color(col));
-                        });
+        // 頂部分頁切換列
+        ui.horizontal(|ui| {
+            let tab_w = (ui.available_width() - 10.0) * 0.5;
+            if ui
+                .add_sized(
+                    [tab_w, 32.0],
+                    egui::Button::new(egui::RichText::new("鏡頭與仰角").strong())
+                        .selected(self.active_tab == ControlTab::Camera),
+                )
+                .clicked()
+            {
+                self.active_tab = ControlTab::Camera;
+            }
+            if ui
+                .add_sized(
+                    [tab_w, 32.0],
+                    egui::Button::new(egui::RichText::new("畫面特效與遮罩").strong())
+                        .selected(self.active_tab == ControlTab::Effects),
+                )
+                .clicked()
+            {
+                self.active_tab = ControlTab::Effects;
+            }
+        });
+
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
+            ControlTab::Camera => self.ui_camera_tab(
+                ui,
+                is_connected,
+                vcam_state,
+                vcam_msg,
+                actual_angle,
+                accelerometer,
+                motor_moving,
+                cooldown_remaining,
+            ),
+            ControlTab::Effects => self.ui_effects_tab(ui),
+        });
+    }
+
+    /// 分頁 1：Win11 原生虛擬鏡頭、俯仰角控制、預設組與水平儀
+    #[allow(clippy::too_many_arguments)]
+    fn ui_camera_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        is_connected: bool,
+        vcam_state: &VCamState,
+        vcam_msg: &str,
+        actual_angle: Option<i32>,
+        accelerometer: Option<Vector4>,
+        motor_moving: bool,
+        cooldown_remaining: f32,
+    ) {
+        // --- 區塊 0：Windows 11 原生虛擬鏡頭輸出控制 ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(egui::RichText::new("Win11 原生虛擬鏡頭").size(15.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (txt, col) = match vcam_state {
+                            VCamState::Running => {
+                                ("● 推流中", egui::Color32::from_rgb(52, 211, 153))
+                            }
+                            VCamState::Stopped => {
+                                ("○ 待命", egui::Color32::from_rgb(156, 163, 175))
+                            }
+                            VCamState::Error(_) => {
+                                ("● 錯誤", egui::Color32::from_rgb(248, 113, 113))
+                            }
+                        };
+                        ui.label(egui::RichText::new(txt).strong().color(col));
                     });
+                });
 
+                ui.label(
+                    egui::RichText::new(format!("裝置名稱：{}", VCAM_FRIENDLY_NAME))
+                        .size(12.0)
+                        .color(egui::Color32::from_rgb(190, 200, 215)),
+                );
+
+                if self.vcam_dll_registered.is_none() {
+                    ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(format!("裝置名稱：{}", VCAM_FRIENDLY_NAME))
-                            .size(12.0)
-                            .color(egui::Color32::from_rgb(190, 200, 215)),
+                        egui::RichText::new("尚未完成一次性系統元件註冊，請點下方按鈕以系統管理員註冊：")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(251, 191, 36)),
                     );
-
-                    if self.vcam_dll_registered.is_none() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("尚未完成一次性系統元件註冊，請點下方按鈕以系統管理員註冊：")
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(251, 191, 36)),
-                        );
-                        ui.horizontal(|ui| {
-                            let reg_btn = egui::Button::new(
-                                egui::RichText::new("註冊虛擬鏡頭元件 (管理員)")
-                                    .strong()
-                                    .color(egui::Color32::BLACK),
-                            )
-                            .fill(egui::Color32::from_rgb(251, 191, 36));
-                            if ui.add(reg_btn).clicked() {
-                                match launch_register_script() {
-                                    Ok(()) => self.reg_launch_error = None,
-                                    Err(e) => self.reg_launch_error = Some(e),
-                                }
+                    ui.horizontal(|ui| {
+                        let reg_btn = egui::Button::new(
+                            egui::RichText::new("註冊虛擬鏡頭元件 (管理員)")
+                                .strong()
+                                .color(egui::Color32::BLACK),
+                        )
+                        .fill(egui::Color32::from_rgb(251, 191, 36));
+                        if ui.add(reg_btn).clicked() {
+                            match launch_register_script() {
+                                Ok(()) => self.reg_launch_error = None,
+                                Err(e) => self.reg_launch_error = Some(e),
                             }
-                            if ui.button("重整狀態").clicked() {
-                                self.vcam_dll_registered = registered_vcam_dll_path();
-                            }
-                        });
-                        if let Some(err) = &self.reg_launch_error {
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .size(11.5)
-                                    .color(egui::Color32::from_rgb(248, 113, 113)),
-                            );
                         }
-                    } else {
-                        ui.add_space(4.0);
+                        if ui.button("重整狀態").clicked() {
+                            self.vcam_dll_registered = registered_vcam_dll_path();
+                        }
+                    });
+                    if let Some(err) = &self.reg_launch_error {
                         ui.label(
-                            egui::RichText::new(vcam_msg)
+                            egui::RichText::new(err)
                                 .size(11.5)
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                                .color(egui::Color32::from_rgb(248, 113, 113)),
                         );
-                        ui.add_space(4.0);
-                        if *vcam_state == VCamState::Running {
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 30.0],
-                                    egui::Button::new(
-                                        egui::RichText::new("停止虛擬鏡頭輸出")
-                                            .strong()
-                                            .color(egui::Color32::WHITE),
-                                    )
-                                    .fill(egui::Color32::from_rgb(185, 28, 28)),
-                                )
-                                .clicked()
-                            {
-                                let _ = self.cmd_tx.send(WorkerCommand::StopVirtualCam);
-                            }
-                        } else if ui
+                    }
+                } else {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(vcam_msg)
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                    if ui
+                        .checkbox(&mut self.config.auto_start_vcam, "開啟工具時自動啟動虛擬鏡頭")
+                        .changed()
+                    {
+                        save_config(&self.config);
+                    }
+                    ui.add_space(4.0);
+                    if *vcam_state == VCamState::Running {
+                        if ui
                             .add_sized(
                                 [ui.available_width(), 30.0],
                                 egui::Button::new(
-                                    egui::RichText::new("啟動虛擬鏡頭（供 LINE / 會議使用）")
+                                    egui::RichText::new("停止虛擬鏡頭輸出")
                                         .strong()
-                                        .color(egui::Color32::BLACK),
+                                        .color(egui::Color32::WHITE),
                                 )
-                                .fill(egui::Color32::from_rgb(52, 211, 153)),
+                                .fill(egui::Color32::from_rgb(185, 28, 28)),
                             )
                             .clicked()
                         {
-                            let _ = self.cmd_tx.send(WorkerCommand::StartVirtualCam);
+                            let _ = self.cmd_tx.send(WorkerCommand::StopVirtualCam);
                         }
+                    } else if ui
+                        .add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::Button::new(
+                                egui::RichText::new("啟動虛擬鏡頭（供 LINE / 會議使用）")
+                                    .strong()
+                                    .color(egui::Color32::BLACK),
+                            )
+                            .fill(egui::Color32::from_rgb(52, 211, 153)),
+                        )
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::StartVirtualCam);
                     }
+                }
+            });
+
+        ui.add_space(10.0);
+
+        // --- 區塊 1：目前俯仰角與滑桿控制 ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(egui::RichText::new("俯仰角控制（通話中可即時調）").size(14.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let readout = actual_angle
+                            .map(|a| format!("{:+}°", a))
+                            .unwrap_or_else(|| "--°".to_string());
+                        ui.label(
+                            egui::RichText::new(readout)
+                                .size(24.0)
+                                .strong()
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                        );
+                    });
                 });
 
-            ui.add_space(10.0);
+                ui.add_space(6.0);
 
-            // --- 區塊 1：目前俯仰角與滑桿控制 ---
-            egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(28, 32, 40))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
+                ui.add_enabled_ui(is_connected, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong(egui::RichText::new("俯仰角控制（通話中可即時調）").size(14.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let readout = actual_angle
-                                .map(|a| format!("{:+}°", a))
-                                .unwrap_or_else(|| "--°".to_string());
-                            ui.label(
-                                egui::RichText::new(readout)
-                                    .size(24.0)
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(56, 189, 248)),
-                            );
-                        });
+                        ui.label("-27°");
+                        let slider = egui::Slider::new(
+                            &mut self.slider_angle,
+                            ELEVATION_MIN..=ELEVATION_MAX,
+                        )
+                        .suffix("°")
+                        .clamping(egui::SliderClamping::Always);
+                        let resp = ui.add_sized([195.0, 24.0], slider);
+                        ui.label("+27°");
+
+                        if resp.changed() {
+                            self.slider_dirty_since = Some(Instant::now());
+                        }
+                        if resp.drag_stopped() && self.slider_dirty_since.is_some() {
+                            self.send_angle_now(self.slider_angle);
+                        }
                     });
 
                     ui.add_space(6.0);
 
-                    ui.add_enabled_ui(is_connected, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("-27°");
-                            let slider = egui::Slider::new(
-                                &mut self.slider_angle,
-                                ELEVATION_MIN..=ELEVATION_MAX,
-                            )
-                            .suffix("°")
-                            .clamping(egui::SliderClamping::Always);
-                            let resp = ui.add_sized([195.0, 24.0], slider);
-                            ui.label("+27°");
-
-                            if resp.changed() {
-                                self.slider_dirty_since = Some(Instant::now());
-                            }
-                            if resp.drag_stopped() && self.slider_dirty_since.is_some() {
-                                self.send_angle_now(self.slider_angle);
-                            }
-                        });
-
-                        ui.add_space(6.0);
-
-                        ui.horizontal(|ui| {
-                            let step_w = 50.0;
-                            if ui.add_sized([step_w, 30.0], egui::Button::new("-5°")).clicked() {
-                                self.send_angle_now(self.slider_angle - 5);
-                            }
-                            if ui.add_sized([step_w, 30.0], egui::Button::new("-2°")).clicked() {
-                                self.send_angle_now(self.slider_angle - 2);
-                            }
-                            if ui.add_sized([58.0, 30.0], egui::Button::new("0° 歸零")).clicked() {
-                                self.send_angle_now(0);
-                            }
-                            if ui.add_sized([step_w, 30.0], egui::Button::new("+2°")).clicked() {
-                                self.send_angle_now(self.slider_angle + 2);
-                            }
-                            if ui.add_sized([step_w, 30.0], egui::Button::new("+5°")).clicked() {
-                                self.send_angle_now(self.slider_angle + 5);
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        let step_w = 50.0;
+                        if ui.add_sized([step_w, 30.0], egui::Button::new("-5°")).clicked() {
+                            self.send_angle_now(self.slider_angle - 5);
+                        }
+                        if ui.add_sized([step_w, 30.0], egui::Button::new("-2°")).clicked() {
+                            self.send_angle_now(self.slider_angle - 2);
+                        }
+                        if ui.add_sized([58.0, 30.0], egui::Button::new("0° 歸零")).clicked() {
+                            self.send_angle_now(0);
+                        }
+                        if ui.add_sized([step_w, 30.0], egui::Button::new("+2°")).clicked() {
+                            self.send_angle_now(self.slider_angle + 2);
+                        }
+                        if ui.add_sized([step_w, 30.0], egui::Button::new("+5°")).clicked() {
+                            self.send_angle_now(self.slider_angle + 5);
+                        }
                     });
-
-                    ui.add_space(8.0);
-
-                    if motor_moving {
-                        ui.label(
-                            egui::RichText::new("⚙ 馬達轉動中...")
-                                .color(egui::Color32::from_rgb(96, 165, 250)),
-                        );
-                    } else if cooldown_remaining > 0.0 {
-                        let frac =
-                            (cooldown_remaining / MOTOR_COOLDOWN.as_secs_f32()).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(format!("馬達冷卻保護：{:.1} 秒", cooldown_remaining))
-                                .desired_height(18.0),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new("✓ 馬達就緒（快捷鍵：↑/↓ 微調、0 歸零）")
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(134, 239, 172)),
-                        );
-                    }
                 });
 
-            ui.add_space(10.0);
+                ui.add_space(8.0);
 
-            // --- 區塊 2：常用預設角度 ---
-            egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(28, 32, 40))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.strong(egui::RichText::new("常用預設角度").size(14.5));
-                    ui.add_space(4.0);
+                if motor_moving {
+                    ui.label(
+                        egui::RichText::new("⚙ 馬達轉動中...")
+                            .color(egui::Color32::from_rgb(96, 165, 250)),
+                    );
+                } else if cooldown_remaining > 0.0 {
+                    let frac = (cooldown_remaining / MOTOR_COOLDOWN.as_secs_f32()).clamp(0.0, 1.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!("馬達冷卻保護：{:.1} 秒", cooldown_remaining))
+                            .desired_height(18.0),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("✓ 馬達就緒（快捷鍵：↑/↓ 微調、0 歸零）")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(134, 239, 172)),
+                    );
+                }
+            });
 
-                    let mut apply_angle: Option<i32> = None;
-                    let mut config_changed = false;
+        ui.add_space(10.0);
 
-                    for idx in 0..self.config.presets.len() {
-                        ui.horizontal(|ui| {
-                            let is_editing = self.editing_preset_idx == Some(idx);
+        // --- 區塊 2：常用預設角度 ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.strong(egui::RichText::new("常用預設角度").size(14.5));
+                ui.add_space(4.0);
 
-                            if is_editing {
-                                let resp = ui.add_sized(
-                                    [135.0, 26.0],
-                                    egui::TextEdit::singleline(&mut self.config.presets[idx].name),
-                                );
-                                if resp.lost_focus()
-                                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
-                                    self.editing_preset_idx = None;
-                                    config_changed = true;
-                                }
-                            } else {
-                                let preset = &self.config.presets[idx];
-                                let label = format!("{} ({:+}°)", preset.name, preset.angle);
-                                ui.add_enabled_ui(is_connected, |ui| {
-                                    if ui
-                                        .add_sized([155.0, 28.0], egui::Button::new(label))
-                                        .clicked()
-                                    {
-                                        apply_angle = Some(preset.angle);
-                                    }
-                                });
+                let mut apply_angle: Option<i32> = None;
+                let mut config_changed = false;
+
+                for idx in 0..self.config.presets.len() {
+                    ui.horizontal(|ui| {
+                        let is_editing = self.editing_preset_idx == Some(idx);
+
+                        if is_editing {
+                            let resp = ui.add_sized(
+                                [135.0, 26.0],
+                                egui::TextEdit::singleline(&mut self.config.presets[idx].name),
+                            );
+                            if resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.editing_preset_idx = None;
+                                config_changed = true;
                             }
-
+                        } else {
+                            let preset = &self.config.presets[idx];
+                            let label = format!("{} ({:+}°)", preset.name, preset.angle);
                             ui.add_enabled_ui(is_connected, |ui| {
                                 if ui
-                                    .add_sized([46.0, 28.0], egui::Button::new("存"))
-                                    .on_hover_text("將目前俯仰角儲存到此預設")
+                                    .add_sized([155.0, 28.0], egui::Button::new(label))
                                     .clicked()
                                 {
-                                    let save_val = actual_angle.unwrap_or(self.slider_angle);
-                                    self.config.presets[idx].angle = save_val;
-                                    config_changed = true;
+                                    apply_angle = Some(preset.angle);
                                 }
                             });
+                        }
 
+                        ui.add_enabled_ui(is_connected, |ui| {
                             if ui
-                                .add_sized(
-                                    [48.0, 28.0],
-                                    egui::Button::new(if is_editing { "完成" } else { "改名" }),
-                                )
+                                .add_sized([46.0, 28.0], egui::Button::new("存"))
+                                .on_hover_text("將目前俯仰角儲存到此預設")
                                 .clicked()
                             {
-                                if is_editing {
-                                    self.editing_preset_idx = None;
-                                    config_changed = true;
-                                } else {
-                                    self.editing_preset_idx = Some(idx);
-                                }
+                                let save_val = actual_angle.unwrap_or(self.slider_angle);
+                                self.config.presets[idx].angle = save_val;
+                                config_changed = true;
                             }
                         });
-                    }
 
-                    if let Some(angle) = apply_angle {
-                        self.send_angle_now(angle);
-                    }
-                    if config_changed {
-                        save_config(&self.config);
-                    }
-                });
-
-            ui.add_space(10.0);
-
-            // --- 區塊 3：機身水平儀（加速度計） ---
-            egui::Frame::group(ui.style())
-                .fill(egui::Color32::from_rgb(28, 32, 40))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.strong(egui::RichText::new("機身水平參考（加速度計）").size(14.0));
-                    ui.add_space(4.0);
-
-                    if let Some(acc) = accelerometer {
-                        let pitch_deg = (-acc.z).atan2(-acc.y).to_degrees();
-                        let roll_deg = acc.x.atan2(-acc.y).to_degrees();
-                        ui.horizontal(|ui| {
-                            ui.label(format!("前後仰角：{:+.1}°", pitch_deg));
-                            ui.separator();
-                            let roll_color = if roll_deg.abs() <= 2.0 {
-                                egui::Color32::from_rgb(134, 239, 172)
+                        if ui
+                            .add_sized(
+                                [48.0, 28.0],
+                                egui::Button::new(if is_editing { "完成" } else { "改名" }),
+                            )
+                            .clicked()
+                        {
+                            if is_editing {
+                                self.editing_preset_idx = None;
+                                config_changed = true;
                             } else {
-                                egui::Color32::from_rgb(251, 191, 36)
-                            };
-                            ui.label(
-                                egui::RichText::new(format!("左右水平：{:+.1}°", roll_deg))
-                                    .color(roll_color),
-                            );
-                        });
-                    } else {
+                                self.editing_preset_idx = Some(idx);
+                            }
+                        }
+                    });
+                }
+
+                if let Some(angle) = apply_angle {
+                    self.send_angle_now(angle);
+                }
+                if config_changed {
+                    save_config(&self.config);
+                }
+            });
+
+        ui.add_space(10.0);
+
+        // --- 區塊 3：機身水平儀（加速度計） ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.strong(egui::RichText::new("機身水平參考（加速度計）").size(14.0));
+                ui.add_space(4.0);
+
+                if let Some(acc) = accelerometer {
+                    let pitch_deg = (-acc.z).atan2(-acc.y).to_degrees();
+                    let roll_deg = acc.x.atan2(-acc.y).to_degrees();
+                    ui.horizontal(|ui| {
+                        ui.label(format!("前後仰角：{:+.1}°", pitch_deg));
+                        ui.separator();
+                        let roll_color = if roll_deg.abs() <= 2.0 {
+                            egui::Color32::from_rgb(134, 239, 172)
+                        } else {
+                            egui::Color32::from_rgb(251, 191, 36)
+                        };
                         ui.label(
-                            egui::RichText::new("尚未取得感測器讀數")
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                            egui::RichText::new(format!("左右水平：{:+.1}°", roll_deg))
+                                .color(roll_color),
                         );
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new("尚未取得感測器讀數")
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                }
+            });
+    }
+
+    /// 分頁 2：Phase 4 即時影像調校、輕量柔膚美肌與隱私遮罩
+    fn ui_effects_tab(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+
+        // --- 區塊 1：一鍵暫離與隱私遮罩 ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.strong(egui::RichText::new("隱私遮罩與暫離模式 (快捷鍵 M)").size(14.5));
+                ui.label(
+                    egui::RichText::new("暫離座位時一鍵遮蔽畫面，虛擬鏡頭不會斷線")
+                        .size(11.5)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add_space(6.0);
+
+                let btn_w = (ui.available_width() - 10.0) * 0.5;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            [btn_w, 32.0],
+                            egui::Button::new("正常畫面")
+                                .selected(self.config.effects.privacy_mode == PrivacyMode::Normal),
+                        )
+                        .clicked()
+                    {
+                        self.config.effects.privacy_mode = PrivacyMode::Normal;
+                        changed = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [btn_w, 32.0],
+                            egui::Button::new("暫離圖卡 (AWAY)").selected(
+                                self.config.effects.privacy_mode == PrivacyMode::AwayCard,
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.config.effects.privacy_mode = PrivacyMode::AwayCard;
+                        changed = true;
                     }
                 });
-        });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            [btn_w, 32.0],
+                            egui::Button::new("毛玻璃模糊")
+                                .selected(self.config.effects.privacy_mode == PrivacyMode::Blur),
+                        )
+                        .clicked()
+                    {
+                        self.config.effects.privacy_mode = PrivacyMode::Blur;
+                        changed = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [btn_w, 32.0],
+                            egui::Button::new("純黑畫面")
+                                .selected(self.config.effects.privacy_mode == PrivacyMode::Black),
+                        )
+                        .clicked()
+                    {
+                        self.config.effects.privacy_mode = PrivacyMode::Black;
+                        changed = true;
+                    }
+                });
+            });
+
+        ui.add_space(10.0);
+
+        // --- 區塊 2：輕量柔膚美肌 ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.strong(egui::RichText::new("輕量柔膚美肌").size(14.5));
+                ui.label(
+                    egui::RichText::new("保留五官輪廓並柔化低光源噪點與膚質")
+                        .size(11.5)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.config.effects.skin_smooth, 0..=100)
+                            .text("柔膚強度")
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+
+        ui.add_space(10.0);
+
+        // --- 區塊 3：即時色彩與光線調校 ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(egui::RichText::new("即時色彩調校").size(14.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("全部重置").clicked() {
+                            self.config.effects.reset_adjustments();
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.config.effects.brightness, -100..=100)
+                            .text("亮度"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.config.effects.contrast, -100..=100)
+                            .text("對比"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.config.effects.saturation, -100..=100)
+                            .text("飽和度"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.config.effects.warmth, -100..=100)
+                            .text("色溫 (冷 ←→ 暖)"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+
+        if changed {
+            self.sync_effects();
+        }
     }
 }
 
@@ -1229,7 +1528,6 @@ fn draw_placeholder(ui: &mut egui::Ui, rect: egui::Rect, title: &str, subtitle: 
 impl eframe::App for KinectTiltApp {
     /// 每幀更新 UI 並處理滑桿防抖與背景狀態同步
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 若尚未偵測到 COM 註冊，每 2 秒自動檢查一次（使用者完成 UAC 註冊後自動解鎖按鈕）
         if self.vcam_dll_registered.is_none()
             && self.last_reg_check.elapsed() >= Duration::from_secs(2)
         {
@@ -1317,14 +1615,14 @@ impl eframe::App for KinectTiltApp {
 
         egui::SidePanel::right("control_panel")
             .resizable(false)
-            .exact_width(320.0)
+            .exact_width(330.0)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(20, 23, 28))
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                self.ui_control_panel(
+                self.ui_right_panel(
                     ui,
                     is_connected,
                     &vcam_state,
