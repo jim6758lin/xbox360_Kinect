@@ -17,7 +17,14 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
 }
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$srcDll = Join-Path $scriptDir "target\release\kinect_vcam_source.dll"
+# 若 target\release 的 DLL 被 FrameServer 鎖住無法覆寫，cargo 仍會把新版放在 deps 目錄，自動挑選最新的一份
+$candidates = @(
+    (Join-Path $scriptDir "target\release\kinect_vcam_source.dll"),
+    (Join-Path $scriptDir "target\release\deps\kinect_vcam_source.dll")
+) | Where-Object { Test-Path $_ }
+$srcDll = $candidates | Sort-Object { (Get-Item $_).LastWriteTime } -Descending | Select-Object -First 1
+if (-not $srcDll) { $srcDll = Join-Path $scriptDir "target\release\kinect_vcam_source.dll" }
+Write-Host "使用 DLL 來源：$srcDll" -ForegroundColor Gray
 $sharedDir = "C:\ProgramData\Kinect360Studio"
 $installedDll = Join-Path $sharedDir "kinect_vcam_source.dll"
 
