@@ -17,6 +17,7 @@ use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
     KinectSensor, Vector4,
 };
+use kinect_tilt::tray::{TrayAction, TrayController};
 use kinect_tilt::vcam::{VirtualCameraSession, registered_vcam_dll_path};
 use kinect_tilt::webcam::{StandardWebcam, WebcamDeviceInfo, list_system_webcams};
 use kinect_vcam_ipc::VCAM_FRIENDLY_NAME;
@@ -81,6 +82,8 @@ struct AppConfig {
     show_grid: bool,
     auto_start_vcam: bool,
     auto_tilt_enabled: bool,
+    minimize_to_tray_on_close: bool,
+    global_hotkeys_enabled: bool,
     presets: Vec<AnglePreset>,
     effects: EffectSettings,
 }
@@ -92,6 +95,8 @@ impl Default for AppConfig {
             show_grid: true,
             auto_start_vcam: true,
             auto_tilt_enabled: false,
+            minimize_to_tray_on_close: true,
+            global_hotkeys_enabled: true,
             presets: vec![
                 AnglePreset {
                     name: "坐姿".to_string(),
@@ -839,6 +844,10 @@ struct KinectTiltApp {
     mirror_flag: Arc<AtomicBool>,
     cmd_tx: Sender<WorkerCommand>,
     worker_handle: Option<JoinHandle<()>>,
+    tray_controller: Option<TrayController>,
+    tray_rx: Receiver<TrayAction>,
+    window_visible: bool,
+    force_exit: bool,
     config: AppConfig,
     active_tab: ControlTab,
     preview_texture: Option<egui::TextureHandle>,
@@ -861,7 +870,7 @@ impl KinectTiltApp {
         let (cmd_tx, cmd_rx) = mpsc::channel();
 
         let worker_handle = spawn_capture_worker(
-            ctx,
+            ctx.clone(),
             Arc::clone(&shared),
             Arc::clone(&mirror_flag),
             config.effects.clone(),
@@ -870,11 +879,19 @@ impl KinectTiltApp {
             cmd_rx,
         );
 
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let tray_controller =
+            TrayController::start(ctx, tray_tx, config.global_hotkeys_enabled);
+
         Self {
             shared,
             mirror_flag,
             cmd_tx,
             worker_handle: Some(worker_handle),
+            tray_controller: Some(tray_controller),
+            tray_rx,
+            window_visible: true,
+            force_exit: false,
             config,
             active_tab: ControlTab::Camera,
             preview_texture: None,
@@ -914,6 +931,57 @@ impl KinectTiltApp {
                 PrivacyMode::Normal
             };
         self.sync_effects();
+    }
+
+    /// 切換視窗顯示與隱藏（縮小至系統匣／從系統匣喚醒）
+    fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
+        self.window_visible = visible;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        if visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    /// 處理來自系統匣右鍵選單或全域快捷鍵的動作
+    fn handle_tray_actions(
+        &mut self,
+        ctx: &egui::Context,
+        is_connected: bool,
+        is_kinect: bool,
+        vcam_state: &VCamState,
+    ) {
+        while let Ok(action) = self.tray_rx.try_recv() {
+            match action {
+                TrayAction::ToggleWindow => {
+                    self.set_window_visible(ctx, !self.window_visible);
+                }
+                TrayAction::ToggleAwayMask => {
+                    self.toggle_away_mask();
+                }
+                TrayAction::ToggleVirtualCam => {
+                    if *vcam_state == VCamState::Running {
+                        let _ = self.cmd_tx.send(WorkerCommand::StopVirtualCam);
+                    } else if self.vcam_dll_registered.is_some() {
+                        let _ = self.cmd_tx.send(WorkerCommand::StartVirtualCam);
+                    }
+                }
+                TrayAction::TiltDelta(delta) => {
+                    if is_connected && is_kinect {
+                        self.send_angle_now(self.slider_angle + delta);
+                    }
+                }
+                TrayAction::TiltZero => {
+                    if is_connected && is_kinect {
+                        self.send_angle_now(0);
+                    }
+                }
+                TrayAction::ExitApp => {
+                    self.force_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
     }
 
     /// 處理鍵盤快捷鍵（僅在沒有編輯輸入框時觸發；Kinect 專屬快捷鍵僅於 Kinect 啟用時有效）
@@ -1031,6 +1099,15 @@ impl KinectTiltApp {
             );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("縮至系統匣")
+                    .on_hover_text("隱藏視窗並在右下角系統匣背景常駐（快捷鍵：Ctrl+Alt+H）")
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.set_window_visible(&ctx, false);
+                }
+
                 if *conn == ConnectionState::Connected {
                     if ui.button("釋放裝置").clicked() {
                         let _ = self.cmd_tx.send(WorkerCommand::Release);
@@ -1409,6 +1486,27 @@ impl KinectTiltApp {
                         .checkbox(&mut self.config.auto_start_vcam, "開啟工具時自動啟動虛擬鏡頭")
                         .changed()
                     {
+                        save_config(&self.config);
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.minimize_to_tray_on_close,
+                            "按關閉鈕 (X) 時縮小至系統匣常駐",
+                        )
+                        .changed()
+                    {
+                        save_config(&self.config);
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.global_hotkeys_enabled,
+                            "啟用全域快捷鍵 (Ctrl+Alt+M/H/↑/↓/0)",
+                        )
+                        .changed()
+                    {
+                        if let Some(tray) = &self.tray_controller {
+                            tray.set_hotkeys_enabled(self.config.global_hotkeys_enabled);
+                        }
                         save_config(&self.config);
                     }
                     ui.add_space(4.0);
@@ -2073,6 +2171,15 @@ impl eframe::App for KinectTiltApp {
         let is_connected = conn == ConnectionState::Connected;
         let is_kinect = selected_source.as_ref().is_some_and(|s| s.is_kinect());
 
+        // 攔截視窗關閉按鈕：若設定為縮小至系統匣，取消關閉並隱藏視窗（除非從系統匣點「完全結束」）
+        if !self.force_exit
+            && self.config.minimize_to_tray_on_close
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.set_window_visible(ctx, false);
+        }
+
         if !self.slider_initialized && is_kinect {
             if let Some(a) = actual_angle {
                 self.slider_angle = a;
@@ -2092,6 +2199,7 @@ impl eframe::App for KinectTiltApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
+        self.handle_tray_actions(ctx, is_connected, is_kinect, &vcam_state);
         self.sync_preview_texture(ctx);
         self.handle_keyboard_shortcuts(ctx, is_connected, is_kinect);
 
@@ -2144,8 +2252,9 @@ impl eframe::App for KinectTiltApp {
             });
     }
 
-    /// 關閉視窗時先移除虛擬鏡頭再釋放攝影機，確保不遺留任何鎖定或殘留裝置
+    /// 關閉視窗時先移除系統匣圖示、停止虛擬鏡頭再釋放攝影機，確保不遺留任何鎖定或殘留裝置
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.tray_controller.take();
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
