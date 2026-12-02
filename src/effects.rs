@@ -104,6 +104,13 @@ pub struct EffectSettings {
     pub use_kinect_depth_bg: bool,
     /// Kinect 硬體深度去背的前景最大距離（公釐，800 ~ 3500 mm）
     pub kinect_depth_max_mm: u16,
+    /// 一般 Webcam 模式是否啟用 ONNX AI 人像去背（免拍空白背景）
+    #[serde(default = "default_true")]
+    pub use_ai_bg: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for EffectSettings {
@@ -122,6 +129,7 @@ impl Default for EffectSettings {
             custom_bg_path: String::new(),
             use_kinect_depth_bg: true,
             kinect_depth_max_mm: 1800,
+            use_ai_bg: true,
         }
     }
 }
@@ -290,9 +298,10 @@ impl EffectsProcessor {
         }
     }
 
-    /// 虛擬背景合成（優先使用 Kinect 硬體深度遮罩，否則退回空白參考背景減除法）
+    /// 虛擬背景合成（優先使用 Kinect 硬體深度遮罩或 AI 人像遮罩，否則退回空白參考背景減除法）
     fn apply_virtual_background(&mut self, rgba: &mut [u8], settings: &EffectSettings) {
-        let use_depth = settings.use_kinect_depth_bg && self.depth_mask.is_some();
+        let use_depth =
+            (settings.use_kinect_depth_bg || settings.use_ai_bg) && self.depth_mask.is_some();
         if !use_depth && self.captured_bg.is_none() {
             return;
         }

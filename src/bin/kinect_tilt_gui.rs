@@ -10,6 +10,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
+use kinect_tilt::ai_vision::AiVisionEngine;
 use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
 };
@@ -19,7 +20,7 @@ use kinect_tilt::gestures::{
 };
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
-    KinectSensor, Vector4,
+    KinectSensor, SkeletonSnapshot, Vector4,
 };
 use kinect_tilt::tray::{TrayAction, TrayController};
 use kinect_tilt::vcam::{VirtualCameraSession, registered_vcam_dll_path};
@@ -180,6 +181,8 @@ struct SharedState {
     vcam_message: String,
     has_captured_bg: bool,
     bg_load_status: String,
+    has_ai_seg: bool,
+    has_ai_pose: bool,
     head_offset_deg: Option<f32>,
     last_gesture_event: String,
     captured_pose_feature: Option<[f32; 15]>,
@@ -204,6 +207,8 @@ impl Default for SharedState {
             vcam_message: "尚未啟動虛擬鏡頭輸出".to_string(),
             has_captured_bg: false,
             bg_load_status: String::new(),
+            has_ai_seg: false,
+            has_ai_pose: false,
             head_offset_deg: None,
             last_gesture_event: String::new(),
             captured_pose_feature: None,
@@ -362,6 +367,74 @@ fn discover_sources(kinect_runtime: Option<&KinectRuntime>) -> Vec<VideoSourceOp
     sources
 }
 
+/// 統一處理 Kinect 或 AI 2D 骨架投影追蹤、手勢識別與對應動作派發
+#[allow(clippy::too_many_arguments)]
+fn update_skeleton_tracking_and_triggers(
+    skel: &SkeletonSnapshot,
+    mirror: bool,
+    recognizer: &mut GestureRecognizer,
+    gestures: &GestureSettings,
+    particles: &mut ParticleSystem,
+    effects: &mut EffectSettings,
+    ui_action_tx: &Sender<TrayAction>,
+    shared: &Arc<Mutex<SharedState>>,
+    ctx: &egui::Context,
+    latest_head_x: &mut f32,
+    latest_hand_elbow_px: &mut Option<((f32, f32), (f32, f32))>,
+) {
+    *latest_head_x = project_joint_to_color_px(skel.head, mirror)
+        .map(|(x, _)| x)
+        .unwrap_or(320.0);
+    *latest_hand_elbow_px = match (
+        project_joint_to_color_px(skel.hand_right, mirror),
+        project_joint_to_color_px(skel.elbow_right, mirror),
+    ) {
+        (Some(h), Some(e)) => Some((h, e)),
+        _ => None,
+    };
+
+    let triggered = recognizer.update(skel, gestures);
+    for (g_name, action) in triggered {
+        match action {
+            GestureAction::None => {}
+            GestureAction::Particles(kind) => {
+                particles.spawn_burst(kind, 14);
+            }
+            GestureAction::LightningStrike => {
+                particles.trigger_lightning(*latest_head_x);
+            }
+            GestureAction::EnergySword => {
+                particles.trigger_sword();
+            }
+            GestureAction::PlaqueHaoBangBang => {
+                particles.trigger_plaque();
+            }
+            GestureAction::VolumeUp
+            | GestureAction::VolumeDown
+            | GestureAction::VolumeMute
+            | GestureAction::MediaPlayPause => {
+                trigger_system_key_action(action);
+            }
+            GestureAction::ToggleAwayMask => {
+                let _ = ui_action_tx.send(TrayAction::ToggleAwayMask);
+            }
+            GestureAction::NextStyleFilter => {
+                let all = StyleFilter::all_with_labels();
+                let cur_idx = all
+                    .iter()
+                    .position(|(f, _)| *f == effects.style_filter)
+                    .unwrap_or(0);
+                let next_filter = all[(cur_idx + 1) % all.len()].0;
+                effects.style_filter = next_filter;
+            }
+        }
+        if let Ok(mut st) = shared.lock() {
+            st.last_gesture_event = format!("已觸發「{}」→ {}", g_name, action.label());
+        }
+        ctx.request_repaint();
+    }
+}
+
 /// 啟動專責管理攝影機來源、`EffectsProcessor`、手勢粒子與 `VirtualCameraSession` 的背景執行緒
 #[allow(clippy::too_many_arguments)]
 fn spawn_capture_worker(
@@ -407,6 +480,8 @@ fn spawn_capture_worker(
         let mut frame_seq_counter: u64 = 0;
         let mut local_rgba: Vec<u8> = Vec::with_capacity(COLOR_WIDTH * COLOR_HEIGHT * 4);
         let mut depth_mask_buf: Vec<u8> = vec![0u8; COLOR_WIDTH * COLOR_HEIGHT];
+        let mut ai_engine = AiVisionEngine::load_default();
+        let mut latest_ai_skeleton: Option<SkeletonSnapshot> = None;
 
         // 探索所有攝影機並自動連線第一個可用來源
         let sources = discover_sources(kinect_runtime.as_ref());
@@ -414,6 +489,8 @@ fn spawn_capture_worker(
         if let Ok(mut st) = shared.lock() {
             st.available_sources = sources;
             st.selected_source = current_source.clone();
+            st.has_ai_seg = ai_engine.has_segmentation();
+            st.has_ai_pose = ai_engine.has_pose();
         }
         if let Some(src) = current_source.as_ref() {
             connect_source(
@@ -550,16 +627,20 @@ fn spawn_capture_worker(
                         particles.trigger_plaque();
                     }
                     WorkerCommand::CaptureCustomPoseFeature => {
-                        let feat = if let Some(ActiveCapture::Kinect(s)) = active_capture.as_ref() {
-                            s.read_primary_skeleton().map(|sk| extract_pose_feature(&sk))
-                        } else {
-                            None
+                        let feat = match active_capture.as_ref() {
+                            Some(ActiveCapture::Kinect(s)) => {
+                                s.read_primary_skeleton().map(|sk| extract_pose_feature(&sk))
+                            }
+                            Some(ActiveCapture::Webcam(_)) => {
+                                latest_ai_skeleton.as_ref().map(extract_pose_feature)
+                            }
+                            None => None,
                         };
                         if let Ok(mut st) = shared.lock() {
                             st.captured_pose_feature = feat;
                             if feat.is_none() {
                                 st.last_gesture_event =
-                                    "錄製失敗：未偵測到完整上半身骨架，請面向 Kinect".to_string();
+                                    "錄製失敗：未偵測到完整上半身骨架，請面向鏡頭".to_string();
                             }
                         }
                         ctx.request_repaint();
@@ -693,6 +774,50 @@ fn spawn_capture_worker(
                         }
                     }
 
+                    // 一般 Webcam（或 Kinect 關閉硬體深度時）使用 ONNX AI 人像去背與 AI 2D 骨架追蹤
+                    let is_webcam = matches!(active_capture.as_ref(), Some(ActiveCapture::Webcam(_)));
+                    let using_hw_depth = !is_webcam
+                        && effects.virtual_bg != VirtualBgMode::Off
+                        && effects.use_kinect_depth_bg;
+                    if !using_hw_depth {
+                        if effects.virtual_bg != VirtualBgMode::Off
+                            && effects.use_ai_bg
+                            && ai_engine.has_segmentation()
+                            && ai_engine.segment_foreground(&local_rgba, &mut depth_mask_buf)
+                        {
+                            processor.set_depth_mask(&depth_mask_buf);
+                        } else {
+                            processor.clear_depth_mask();
+                        }
+                    }
+
+                    if is_webcam {
+                        if gestures.enabled && ai_engine.has_pose() {
+                            let mirror = mirror_flag.load(Ordering::Relaxed);
+                            latest_ai_skeleton = ai_engine.estimate_skeleton(&local_rgba, mirror);
+                            if let Some(skel) = latest_ai_skeleton.as_ref() {
+                                update_skeleton_tracking_and_triggers(
+                                    skel,
+                                    mirror,
+                                    &mut recognizer,
+                                    &gestures,
+                                    &mut particles,
+                                    &mut effects,
+                                    &ui_action_tx,
+                                    &shared,
+                                    &ctx,
+                                    &mut latest_head_x,
+                                    &mut latest_hand_elbow_px,
+                                );
+                            } else {
+                                latest_hand_elbow_px = None;
+                            }
+                        } else {
+                            latest_ai_skeleton = None;
+                            latest_hand_elbow_px = None;
+                        }
+                    }
+
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
                     particles.update_and_render(&mut local_rgba, latest_hand_elbow_px);
@@ -739,58 +864,21 @@ fn spawn_capture_worker(
                 // 1. 處理手勢與自訂姿勢識別，並更新右手/頭部螢幕投影座標
                 if let Some(skel) = skel_opt.as_ref() {
                     let mirror = mirror_flag.load(Ordering::Relaxed);
-                    latest_head_x = project_joint_to_color_px(skel.head, mirror)
-                        .map(|(x, _)| x)
-                        .unwrap_or(320.0);
-                    latest_hand_elbow_px = match (
-                        project_joint_to_color_px(skel.hand_right, mirror),
-                        project_joint_to_color_px(skel.elbow_right, mirror),
-                    ) {
-                        (Some(h), Some(e)) => Some((h, e)),
-                        _ => None,
-                    };
-
-                    let triggered = recognizer.update(skel, &gestures);
-                    for (g_name, action) in triggered {
-                        match action {
-                            GestureAction::None => {}
-                            GestureAction::Particles(kind) => {
-                                particles.spawn_burst(kind, 14);
-                            }
-                            GestureAction::LightningStrike => {
-                                particles.trigger_lightning(latest_head_x);
-                            }
-                            GestureAction::EnergySword => {
-                                particles.trigger_sword();
-                            }
-                            GestureAction::PlaqueHaoBangBang => {
-                                particles.trigger_plaque();
-                            }
-                            GestureAction::VolumeUp
-                            | GestureAction::VolumeDown
-                            | GestureAction::VolumeMute
-                            | GestureAction::MediaPlayPause => {
-                                trigger_system_key_action(action);
-                            }
-                            GestureAction::ToggleAwayMask => {
-                                let _ = ui_action_tx.send(TrayAction::ToggleAwayMask);
-                            }
-                            GestureAction::NextStyleFilter => {
-                                let all = StyleFilter::all_with_labels();
-                                let cur_idx = all
-                                    .iter()
-                                    .position(|(f, _)| *f == effects.style_filter)
-                                    .unwrap_or(0);
-                                let next_filter = all[(cur_idx + 1) % all.len()].0;
-                                effects.style_filter = next_filter;
-                            }
-                        }
-                        if let Ok(mut st) = shared.lock() {
-                            st.last_gesture_event =
-                                format!("已觸發「{}」→ {}", g_name, action.label());
-                        }
-                        ctx.request_repaint();
-                    }
+                    update_skeleton_tracking_and_triggers(
+                        skel,
+                        mirror,
+                        &mut recognizer,
+                        &gestures,
+                        &mut particles,
+                        &mut effects,
+                        &ui_action_tx,
+                        &shared,
+                        &ctx,
+                        &mut latest_head_x,
+                        &mut latest_hand_elbow_px,
+                    );
+                } else {
+                    latest_hand_elbow_px = None;
                 }
 
                 // 2. 處理自動追焦仰角 (Auto-Tilt)
@@ -1438,6 +1526,8 @@ impl KinectTiltApp {
         vcam_msg: &str,
         has_captured_bg: bool,
         bg_load_status: &str,
+        has_ai_seg: bool,
+        has_ai_pose: bool,
         head_offset_deg: Option<f32>,
         last_gesture_event: &str,
         actual_angle: Option<i32>,
@@ -1497,10 +1587,16 @@ impl KinectTiltApp {
                 motor_moving,
                 cooldown_remaining,
             ),
-            ControlTab::Effects => {
-                self.ui_effects_tab(ui, is_kinect, has_captured_bg, bg_load_status)
+            ControlTab::Effects => self.ui_effects_tab(
+                ui,
+                is_kinect,
+                has_captured_bg,
+                bg_load_status,
+                has_ai_seg,
+            ),
+            ControlTab::Gestures => {
+                self.ui_gestures_tab(ui, is_kinect, has_ai_pose, last_gesture_event)
             }
-            ControlTab::Gestures => self.ui_gestures_tab(ui, is_kinect, last_gesture_event),
         });
     }
 
@@ -1903,6 +1999,7 @@ impl KinectTiltApp {
         is_kinect: bool,
         has_captured_bg: bool,
         bg_load_status: &str,
+        has_ai_seg: bool,
     ) {
         let mut changed = false;
 
@@ -1978,6 +2075,7 @@ impl KinectTiltApp {
                 ui.strong(egui::RichText::new("虛擬背景去背").size(14.5));
 
                 let using_hw_depth = is_kinect && self.config.effects.use_kinect_depth_bg;
+                let using_ai_seg = !using_hw_depth && has_ai_seg && self.config.effects.use_ai_bg;
                 ui.add_enabled_ui(is_kinect, |ui| {
                     if ui
                         .checkbox(
@@ -1989,8 +2087,23 @@ impl KinectTiltApp {
                         changed = true;
                     }
                 });
+                if !is_kinect {
+                    ui.add_enabled_ui(has_ai_seg, |ui| {
+                        let label = if has_ai_seg {
+                            "🤖 AI 人像去背（ONNX 免擷取空白背景）"
+                        } else {
+                            "🤖 AI 人像去背（未找到 models/selfie_segmentation.onnx）"
+                        };
+                        if ui
+                            .checkbox(&mut self.config.effects.use_ai_bg, label)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
 
-                if !using_hw_depth {
+                if !using_hw_depth && !using_ai_seg {
                     ui.label(
                         egui::RichText::new("先離席 1 秒點「擷取空白背景」，坐回畫面即可去背換背景")
                             .size(11.5)
@@ -2225,8 +2338,14 @@ impl KinectTiltApp {
         }
     }
 
-    /// 分頁 3：Phase 8 浮動粒子試放、Kinect 動態手勢與自訂姿勢錄製
-    fn ui_gestures_tab(&mut self, ui: &mut egui::Ui, is_kinect: bool, last_gesture_event: &str) {
+    /// 分頁 3：Phase 8/9 浮動粒子試放、Kinect/AI 動態手勢與自訂姿勢錄製
+    fn ui_gestures_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        is_kinect: bool,
+        has_ai_pose: bool,
+        last_gesture_event: &str,
+    ) {
         // --- 區塊 1：一鍵試放浮動粒子特效（通用於 Kinect 與一般 Webcam） ---
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(28, 32, 40))
@@ -2293,16 +2412,17 @@ impl KinectTiltApp {
 
         ui.add_space(8.0);
 
-        // --- 區塊 2：Kinect 內建動態手勢綁定 ---
+        // --- 區塊 2：Kinect / AI 內建動態手勢綁定 ---
+        let skeleton_ready = is_kinect || has_ai_pose;
         let mut gestures_changed = false;
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(28, 32, 40))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
-                ui.add_enabled_ui(is_kinect, |ui| {
+                ui.add_enabled_ui(skeleton_ready, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong(egui::RichText::new("Kinect 骨架手勢觸發").size(14.5));
+                        ui.strong(egui::RichText::new("骨架手勢觸發 (Kinect / AI)").size(14.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .checkbox(&mut self.config.gestures.enabled, "啟用")
@@ -2313,13 +2433,22 @@ impl KinectTiltApp {
                         });
                     });
 
-                    if !is_kinect {
+                    if !skeleton_ready {
                         ui.label(
-                            egui::RichText::new("ℹ 手勢識別需使用 Xbox 360 Kinect 3D 骨架感測器")
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(251, 191, 36)),
+                            egui::RichText::new(
+                                "ℹ 需使用 Kinect 或於 models/ 放置 movenet_lightning.onnx",
+                            )
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(251, 191, 36)),
                         );
-                    } else if !last_gesture_event.is_empty() {
+                    } else if !is_kinect && has_ai_pose {
+                        ui.label(
+                            egui::RichText::new("🤖 已啟用一般 Webcam AI 2D 骨架追蹤（無需 Kinect）")
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(52, 211, 153)),
+                        );
+                    }
+                    if skeleton_ready && !last_gesture_event.is_empty() {
                         ui.label(
                             egui::RichText::new(last_gesture_event)
                                 .size(11.5)
@@ -2369,7 +2498,7 @@ impl KinectTiltApp {
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
-                ui.add_enabled_ui(is_kinect, |ui| {
+                ui.add_enabled_ui(skeleton_ready, |ui| {
                     ui.strong(egui::RichText::new("自訂姿勢錄製 (Pose Recorder)").size(14.5));
                     ui.label(
                         egui::RichText::new("設定動作名稱與觸發事件，點錄製後於 3 秒內擺好姿勢")
@@ -2518,6 +2647,8 @@ impl eframe::App for KinectTiltApp {
             vcam_msg,
             has_captured_bg,
             bg_load_status,
+            has_ai_seg,
+            has_ai_pose,
             head_offset_deg,
             last_gesture_event,
             captured_pose_feature,
@@ -2542,6 +2673,8 @@ impl eframe::App for KinectTiltApp {
                     st.vcam_message.clone(),
                     st.has_captured_bg,
                     st.bg_load_status.clone(),
+                    st.has_ai_seg,
+                    st.has_ai_pose,
                     st.head_offset_deg,
                     st.last_gesture_event.clone(),
                     st.captured_pose_feature.take(),
@@ -2561,6 +2694,8 @@ impl eframe::App for KinectTiltApp {
                     String::new(),
                     false,
                     String::new(),
+                    false,
+                    false,
                     None,
                     String::new(),
                     None,
@@ -2665,6 +2800,8 @@ impl eframe::App for KinectTiltApp {
                     &vcam_msg,
                     has_captured_bg,
                     &bg_load_status,
+                    has_ai_seg,
+                    has_ai_pose,
                     head_offset_deg,
                     &last_gesture_event,
                     actual_angle,
