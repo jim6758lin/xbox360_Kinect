@@ -1624,11 +1624,29 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kinect_tilt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
+ "kinect_vcam_ipc",
  "serde",
  "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "kinect_vcam_ipc"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "kinect_vcam_source"
+version = "0.1.0"
+dependencies = [
+ "kinect_vcam_ipc",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

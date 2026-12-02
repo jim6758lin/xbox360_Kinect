@@ -6,6 +6,7 @@
 use kinect_tilt::kinect::{
     describe_hresult, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime, KinectSensor, S_OK,
 };
+use kinect_tilt::vcam::{VirtualCameraSession, registered_vcam_dll_path};
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -20,10 +21,32 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(|s| s.as_str()).unwrap_or("status");
 
-    // 處理說明指令（不需連接硬體）
+    // 處理說明與虛擬鏡頭狀態指令（不需佔用 Kinect 硬體）
     if matches!(command, "help" | "-h" | "--help") {
         print_usage();
         return ExitCode::SUCCESS;
+    }
+    if command == "vcam-status" {
+        return match cmd_vcam_status() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[錯誤] {}", e);
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if command == "vcam-test" {
+        let secs = args
+            .get(1)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(15);
+        return match cmd_vcam_test(secs) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[錯誤] {}", e);
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // 載入 Kinect10.dll 並取得預設感測器
@@ -117,6 +140,39 @@ fn print_usage() {
     println!("  kinect_tilt down [步進度數]  向下壓低指定度數（預設 3°）");
     println!("  kinect_tilt center          歸零回到水平位置 (0°)");
     println!("  kinect_tilt interactive     進入互動式調整模式（附帶馬達冷卻保護）");
+    println!("  kinect_tilt vcam-status     檢查 Win11 原生虛擬鏡頭 COM 註冊狀態");
+    println!("  kinect_tilt vcam-test [秒]  啟動測試模式虛擬鏡頭（不需 Kinect，供驗證系統辨識）");
+}
+
+/// 檢查 Windows 11 原生虛擬鏡頭 COM DLL 是否已完成系統註冊
+fn cmd_vcam_status() -> Result<(), String> {
+    println!("=== Win11 原生虛擬鏡頭狀態 ===");
+    match registered_vcam_dll_path() {
+        Some(path) => {
+            println!("COM 註冊狀態：已註冊");
+            println!("DLL 檔案路徑：{}", path);
+        }
+        None => {
+            println!("COM 註冊狀態：尚未註冊（或 DLL 路徑無效）");
+            println!("請以系統管理員身分執行 register_vcam.ps1 完成一次性註冊。");
+        }
+    }
+    Ok(())
+}
+
+/// 啟動虛擬鏡頭並輸出動態待命測試畫面指定秒數，供驗證 Windows 11 系統相機辨識
+fn cmd_vcam_test(seconds: u64) -> Result<(), String> {
+    println!("正在啟動 Windows 11 原生虛擬鏡頭（測試 {} 秒）...", seconds);
+    let session = VirtualCameraSession::start()?;
+    println!(
+        "[成功] 虛擬鏡頭「{}」已啟動！請立即在 Windows 11 相機或視訊軟體中確認畫面。",
+        session.friendly_name()
+    );
+    thread::sleep(Duration::from_secs(seconds));
+    println!("測試結束，正在停止並移除虛擬鏡頭...");
+    drop(session);
+    println!("已乾淨移除虛擬鏡頭。");
+    Ok(())
 }
 
 /// 解析可選的步進角度參數（確保為正整數）
