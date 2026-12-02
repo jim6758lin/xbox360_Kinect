@@ -360,7 +360,10 @@ impl EffectsProcessor {
                 }
             }
 
-            // 2. 垂直方向 7 像素平均模糊至 mask_blur_out，並套用去光暈對比曲線混合
+            // 2. 垂直方向 7 像素平均模糊＋邊緣帶色度引導聯合雙邊濾波 (Joint Bilateral)＋去光暈混合
+            let cutoff = 0.06 + ((settings.bg_threshold.clamp(10, 80) - 10) as f32 / 70.0) * 0.24;
+            let span = (0.92 - cutoff).max(0.25);
+
             for y in 0..h {
                 let y0 = y.saturating_sub(R);
                 let y1 = (y + R).min(h - 1);
@@ -372,8 +375,35 @@ impl EffectsProcessor {
                         sum += self.mask_blur_tmp[yy * w + x] as u32;
                     }
                     let blurred = (sum / cnt) as f32 / 255.0;
-                    // 裁剪外圍微弱光暈 (< 14%)，保留 7x7 柔和邊緣過渡
-                    let fg_alpha = ((blurred - 0.14) / 0.76).clamp(0.0, 1.0);
+
+                    // 僅針對人物輪廓過渡帶 (4%~96%) 執行色度引導邊緣對齊，讓髮絲與衣領貼合原圖輪廓
+                    let refined = if blurred > 0.04 && blurred < 0.96 {
+                        let cp = (row + x) * 4;
+                        let cr = rgba[cp] as f32;
+                        let cg = rgba[cp + 1] as f32;
+                        let cb = rgba[cp + 2] as f32;
+                        let mut w_sum = 0.0f32;
+                        let mut m_sum = 0.0f32;
+                        for dy in [-4i32, -2, 0, 2, 4] {
+                            let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                            for dx in [-4i32, -2, 0, 2, 4] {
+                                let sx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                                let sp = (sy * w + sx) * 4;
+                                let dr = rgba[sp] as f32 - cr;
+                                let dg = rgba[sp + 1] as f32 - cg;
+                                let db = rgba[sp + 2] as f32 - cb;
+                                let color_sq = dr * dr + dg * dg + db * db;
+                                let weight = 1.0 / (1.0 + color_sq * 0.0018);
+                                w_sum += weight;
+                                m_sum += weight * (self.mask_blur_tmp[sy * w + sx] as f32 / 255.0);
+                            }
+                        }
+                        if w_sum > 1e-4 { m_sum / w_sum } else { blurred }
+                    } else {
+                        blurred
+                    };
+
+                    let fg_alpha = ((refined - cutoff) / span).clamp(0.0, 1.0);
                     if fg_alpha < 0.99 {
                         let p = (row + x) * 4;
                         let bg_alpha = 1.0 - fg_alpha;
