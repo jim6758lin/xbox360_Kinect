@@ -31,7 +31,7 @@ use kinect_vcam_ipc::VCAM_FRIENDLY_NAME;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1104,6 +1104,7 @@ struct KinectTiltApp {
     tray_controller: Option<TrayController>,
     tray_rx: Receiver<TrayAction>,
     window_visible: Arc<AtomicBool>,
+    main_hwnd: Arc<AtomicUsize>,
     force_exit: Arc<AtomicBool>,
     config: AppConfig,
     active_tab: ControlTab,
@@ -1147,12 +1148,14 @@ impl KinectTiltApp {
 
         let force_exit = Arc::new(AtomicBool::new(false));
         let window_visible = Arc::new(AtomicBool::new(true));
+        let main_hwnd = Arc::new(AtomicUsize::new(0));
         let tray_controller = TrayController::start(
             ctx,
             tray_tx,
             config.global_hotkeys_enabled,
             Arc::clone(&force_exit),
             Arc::clone(&window_visible),
+            Arc::clone(&main_hwnd),
         );
 
         Self {
@@ -1163,6 +1166,7 @@ impl KinectTiltApp {
             tray_controller: Some(tray_controller),
             tray_rx,
             window_visible,
+            main_hwnd,
             force_exit,
             config,
             active_tab: ControlTab::Camera,
@@ -1221,10 +1225,48 @@ impl KinectTiltApp {
     /// 切換視窗顯示與隱藏（縮小至系統匣／從系統匣喚醒）
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.window_visible.store(visible, Ordering::SeqCst);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
-        if visible {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        if self.main_hwnd.load(Ordering::SeqCst) == 0 {
+            let title: Vec<u16> = "Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效\0"
+                .encode_utf16()
+                .collect();
+            if let Ok(hwnd) = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                    windows::core::PCWSTR::null(),
+                    windows::core::PCWSTR(title.as_ptr()),
+                )
+            } {
+                if !hwnd.0.is_null() {
+                    self.main_hwnd.store(hwnd.0 as usize, Ordering::SeqCst);
+                }
+            }
+        }
+        let cached = self.main_hwnd.load(Ordering::SeqCst);
+        if cached != 0 {
+            let hwnd = windows::Win32::Foundation::HWND(cached as *mut _);
+            unsafe {
+                if visible {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                    );
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                    );
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+                } else {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                    );
+                }
+            }
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+            if visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
     }
 

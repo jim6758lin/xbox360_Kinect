@@ -8,7 +8,7 @@ use eframe::egui;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -26,10 +26,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    HICON, ICONINFO, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetMessageW, HICON, ICONINFO, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -79,6 +81,7 @@ impl TrayController {
         initial_hotkeys_enabled: bool,
         force_exit: Arc<AtomicBool>,
         window_visible: Arc<AtomicBool>,
+        main_hwnd: Arc<AtomicUsize>,
     ) -> Self {
         let hotkeys_enabled = Arc::new(AtomicBool::new(initial_hotkeys_enabled));
         let hk_flag = Arc::clone(&hotkeys_enabled);
@@ -91,6 +94,7 @@ impl TrayController {
                 hk_flag,
                 force_exit,
                 window_visible,
+                main_hwnd,
                 hwnd_tx,
             );
         });
@@ -131,10 +135,47 @@ struct TrayWindowContext {
     hotkeys_enabled: Arc<AtomicBool>,
     force_exit: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
+    main_hwnd: Arc<AtomicUsize>,
 }
 
-/// 直接從系統匣執行緒切換主視窗顯示／隱藏（避免視窗隱藏時 winit 休眠導致 ToggleWindow 無反應）
+/// 取得主視窗 Win32 HWND（若尚未快取則依視窗標題搜尋並快取）
+fn resolve_main_hwnd(main_hwnd: &AtomicUsize) -> Option<HWND> {
+    let cached = main_hwnd.load(Ordering::SeqCst);
+    if cached != 0 {
+        return Some(HWND(cached as *mut _));
+    }
+    let title = to_wide_null("Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效");
+    let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }.ok()?;
+    if !found.0.is_null() {
+        main_hwnd.store(found.0 as usize, Ordering::SeqCst);
+        Some(found)
+    } else {
+        None
+    }
+}
+
+/// 直接透過 Win32 `ShowWindow` 切換主視窗顯示／隱藏（完全繞過 eframe 隱藏時不喚醒的問題）
 fn dispatch_tray_toggle_window(ctx: &TrayWindowContext) {
+    if let Some(target_hwnd) = resolve_main_hwnd(&ctx.main_hwnd) {
+        let currently_visible = unsafe { IsWindowVisible(target_hwnd).as_bool() };
+        let next_visible = !currently_visible;
+        ctx.window_visible.store(next_visible, Ordering::SeqCst);
+        unsafe {
+            if next_visible {
+                let _ = ShowWindow(target_hwnd, SW_RESTORE);
+                let _ = ShowWindow(target_hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(target_hwnd);
+            } else {
+                let _ = ShowWindow(target_hwnd, SW_HIDE);
+            }
+        }
+        if next_visible {
+            ctx.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.ctx.request_repaint();
+        }
+        return;
+    }
+
     let next_visible = !ctx.window_visible.load(Ordering::SeqCst);
     ctx.window_visible.store(next_visible, Ordering::SeqCst);
     ctx.ctx
@@ -307,6 +348,7 @@ fn run_tray_message_loop(
     hotkeys_enabled: Arc<AtomicBool>,
     force_exit: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
+    main_hwnd: Arc<AtomicUsize>,
     hwnd_tx: Sender<usize>,
 ) {
     let class_name = to_wide_null("Kinect360StudioTrayWndClass");
@@ -328,6 +370,7 @@ fn run_tray_message_loop(
         hotkeys_enabled,
         force_exit,
         window_visible,
+        main_hwnd,
     });
     let ctx_ptr = Box::into_raw(wnd_ctx);
 
@@ -460,7 +503,12 @@ unsafe extern "system" fn tray_wnd_proc(
                     if act == TrayAction::ExitApp {
                         ctx.force_exit.store(true, Ordering::SeqCst);
                         let _ = ctx.action_tx.send(TrayAction::ExitApp);
-                        // 視窗若處於縮小隱藏狀態，須先恢復可見再送出 Close 才會觸發 winit 關閉流程
+                        if let Some(target_hwnd) = resolve_main_hwnd(&ctx.main_hwnd) {
+                            unsafe {
+                                let _ = ShowWindow(target_hwnd, SW_SHOW);
+                                let _ = PostMessageW(target_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
+                        }
                         ctx.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         ctx.ctx.request_repaint();
