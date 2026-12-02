@@ -3,9 +3,9 @@
 //! 用於測試透過 Rust 呼叫 `Kinect10.dll` 讀取與調整 Kinect v1 馬達角度，
 //! 以及驗證與 `kinect_webcam.ax` 同時運行時的相容性。
 
-mod kinect;
-
-use kinect::{describe_hresult, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime, KinectSensor, S_OK};
+use kinect_tilt::kinect::{
+    describe_hresult, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime, KinectSensor, S_OK,
+};
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
