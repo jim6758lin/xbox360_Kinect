@@ -255,8 +255,10 @@ fn send_virtual_key(vk: VIRTUAL_KEY) {
 
 /// 即時手勢與自訂姿勢偵測器（含去抖動與冷卻保護）
 pub struct GestureRecognizer {
-    // 拍手追蹤狀態
+    // 拍手追蹤狀態（3 秒內連續 3 次合掌）
     was_hands_apart: bool,
+    clap_count: u8,
+    clap_window_start: Instant,
     last_clap_at: Instant,
 
     // 單手揮手追蹤狀態（共用狀態結構）
@@ -358,6 +360,8 @@ impl GestureRecognizer {
         let past = Instant::now() - Duration::from_secs(10);
         Self {
             was_hands_apart: true,
+            clap_count: 0,
+            clap_window_start: past,
             last_clap_at: past,
             wave_right: WaveTracker::new(past),
             wave_left: WaveTracker::new(past),
@@ -395,18 +399,29 @@ impl GestureRecognizer {
         }
         let now = Instant::now();
 
-        // 1. 拍手偵測：雙手由分開 (>0.24m) 快速合攏 (<0.16m)
+        // 1. 拍手偵測：3 秒內完成連續 3 次「雙手分開 (>0.24m) → 快速合攏 (<0.16m)」才觸發
         let hand_dist = vec3_dist(skel.hand_left, skel.hand_right);
         if hand_dist > 0.24 {
             self.was_hands_apart = true;
-        } else if hand_dist < 0.16
-            && self.was_hands_apart
-            && now.duration_since(self.last_clap_at) >= Duration::from_millis(1100)
-        {
+        } else if hand_dist < 0.16 && self.was_hands_apart {
             self.was_hands_apart = false;
-            self.last_clap_at = now;
-            if settings.on_clap != GestureAction::None {
-                fired.push(("拍手 (Clap)".to_string(), settings.on_clap));
+            if self.clap_count == 0
+                || now.duration_since(self.clap_window_start) > Duration::from_secs(3)
+            {
+                self.clap_window_start = now;
+                self.clap_count = 1;
+            } else {
+                self.clap_count = self.clap_count.saturating_add(1);
+            }
+
+            if self.clap_count >= 3
+                && now.duration_since(self.last_clap_at) >= Duration::from_millis(1800)
+            {
+                self.clap_count = 0;
+                self.last_clap_at = now;
+                if settings.on_clap != GestureAction::None {
+                    fired.push(("連續拍手3次".to_string(), settings.on_clap));
+                }
             }
         }
 
@@ -929,7 +944,6 @@ impl ParticleSystem {
 
         let mut next_state: Option<BasketballPhase> = None;
         let mut clear_state = false;
-        let mut spawn_swish_sparkles = false;
 
         if let Some(state) = self.basketball.as_mut() {
             match state {
@@ -974,7 +988,7 @@ impl ParticleSystem {
                     }
 
                     if next_state.is_none() && !clear_state {
-                        draw_basketball(rgba, pos.0, pos.1, 28.0, 0.2, 1.0);
+                        draw_basketball(rgba, pos.0, pos.1, 56.0, 0.2, 1.0);
                     }
                 }
                 BasketballPhase::FlyingOut {
@@ -989,12 +1003,12 @@ impl ParticleSystem {
                     pos.1 += *vy * dt;
                     *spin += dt * 12.0;
 
-                    if pos.0 > -45.0
-                        && pos.0 < VCAM_WIDTH as f32 + 45.0
-                        && pos.1 > -45.0
-                        && pos.1 < VCAM_HEIGHT as f32 + 45.0
+                    if pos.0 > -65.0
+                        && pos.0 < VCAM_WIDTH as f32 + 65.0
+                        && pos.1 > -65.0
+                        && pos.1 < VCAM_HEIGHT as f32 + 65.0
                     {
-                        draw_basketball(rgba, pos.0, pos.1, 26.0, *spin, 1.0);
+                        draw_basketball(rgba, pos.0, pos.1, 50.0, *spin, 1.0);
                     }
 
                     // 投出後過 2 秒，右上後方浮現籃球架並讓球由畫面上方落下空心入網
@@ -1027,7 +1041,6 @@ impl ParticleSystem {
                     if !*swished && ball_pos.1 >= rim_y {
                         *swished = true;
                         *swish_age = 0.0;
-                        spawn_swish_sparkles = true;
                     }
                     if *swished {
                         *swish_age += dt;
@@ -1061,9 +1074,6 @@ impl ParticleSystem {
             }
         }
 
-        if spawn_swish_sparkles {
-            self.spawn_burst(ParticleKind::Sparkle, 14);
-        }
         if let Some(ns) = next_state {
             self.basketball = Some(ns);
         } else if clear_state {
