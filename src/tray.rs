@@ -79,13 +79,21 @@ impl TrayController {
         action_tx: Sender<TrayAction>,
         initial_hotkeys_enabled: bool,
         force_exit: Arc<AtomicBool>,
+        window_visible: Arc<AtomicBool>,
     ) -> Self {
         let hotkeys_enabled = Arc::new(AtomicBool::new(initial_hotkeys_enabled));
         let hk_flag = Arc::clone(&hotkeys_enabled);
 
         let (hwnd_tx, hwnd_rx) = std::sync::mpsc::channel::<usize>();
         let handle = thread::spawn(move || {
-            run_tray_message_loop(ctx, action_tx, hk_flag, force_exit, hwnd_tx);
+            run_tray_message_loop(
+                ctx,
+                action_tx,
+                hk_flag,
+                force_exit,
+                window_visible,
+                hwnd_tx,
+            );
         });
 
         let hwnd_raw = hwnd_rx.recv().unwrap_or(0);
@@ -123,6 +131,21 @@ struct TrayWindowContext {
     action_tx: Sender<TrayAction>,
     hotkeys_enabled: Arc<AtomicBool>,
     force_exit: Arc<AtomicBool>,
+    window_visible: Arc<AtomicBool>,
+}
+
+/// 直接從系統匣執行緒切換主視窗顯示／隱藏（避免視窗隱藏時 winit 休眠導致 ToggleWindow 無反應）
+fn dispatch_tray_toggle_window(ctx: &TrayWindowContext) {
+    let next_visible = !ctx.window_visible.load(Ordering::SeqCst);
+    ctx.window_visible.store(next_visible, Ordering::SeqCst);
+    ctx.ctx
+        .send_viewport_cmd(egui::ViewportCommand::Visible(next_visible));
+    if next_visible {
+        ctx.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+    ctx.ctx.request_repaint();
 }
 
 /// 將 Rust 字串轉為結尾含 0 的 UTF-16 緩衝區
@@ -284,6 +307,7 @@ fn run_tray_message_loop(
     action_tx: Sender<TrayAction>,
     hotkeys_enabled: Arc<AtomicBool>,
     force_exit: Arc<AtomicBool>,
+    window_visible: Arc<AtomicBool>,
     hwnd_tx: Sender<usize>,
 ) {
     let class_name = to_wide_null("Kinect360StudioTrayWndClass");
@@ -304,6 +328,7 @@ fn run_tray_message_loop(
         action_tx,
         hotkeys_enabled,
         force_exit,
+        window_visible,
     });
     let ctx_ptr = Box::into_raw(wnd_ctx);
 
@@ -409,9 +434,8 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TRAY_CALLBACK => {
             if let Some(ctx) = ctx_opt {
                 match lparam.0 as u32 {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                        let _ = ctx.action_tx.send(TrayAction::ToggleWindow);
-                        ctx.ctx.request_repaint();
+                    WM_LBUTTONUP => {
+                        dispatch_tray_toggle_window(ctx);
                     }
                     WM_RBUTTONUP => unsafe {
                         show_tray_context_menu(hwnd, ctx);
@@ -449,6 +473,8 @@ unsafe extern "system" fn tray_wnd_proc(
                             thread::sleep(std::time::Duration::from_millis(900));
                             std::process::exit(0);
                         });
+                    } else if act == TrayAction::ToggleWindow {
+                        dispatch_tray_toggle_window(ctx);
                     } else {
                         let _ = ctx.action_tx.send(act);
                         ctx.ctx.request_repaint();
@@ -469,8 +495,12 @@ unsafe extern "system" fn tray_wnd_proc(
                         _ => None,
                     };
                     if let Some(act) = action {
-                        let _ = ctx.action_tx.send(act);
-                        ctx.ctx.request_repaint();
+                        if act == TrayAction::ToggleWindow {
+                            dispatch_tray_toggle_window(ctx);
+                        } else {
+                            let _ = ctx.action_tx.send(act);
+                            ctx.ctx.request_repaint();
+                        }
                     }
                 }
             }

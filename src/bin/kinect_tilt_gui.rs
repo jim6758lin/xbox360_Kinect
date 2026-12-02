@@ -1103,7 +1103,7 @@ struct KinectTiltApp {
     worker_handle: Option<JoinHandle<()>>,
     tray_controller: Option<TrayController>,
     tray_rx: Receiver<TrayAction>,
-    window_visible: bool,
+    window_visible: Arc<AtomicBool>,
     force_exit: Arc<AtomicBool>,
     config: AppConfig,
     active_tab: ControlTab,
@@ -1146,11 +1146,13 @@ impl KinectTiltApp {
         );
 
         let force_exit = Arc::new(AtomicBool::new(false));
+        let window_visible = Arc::new(AtomicBool::new(true));
         let tray_controller = TrayController::start(
             ctx,
             tray_tx,
             config.global_hotkeys_enabled,
             Arc::clone(&force_exit),
+            Arc::clone(&window_visible),
         );
 
         Self {
@@ -1160,7 +1162,7 @@ impl KinectTiltApp {
             worker_handle: Some(worker_handle),
             tray_controller: Some(tray_controller),
             tray_rx,
-            window_visible: true,
+            window_visible,
             force_exit,
             config,
             active_tab: ControlTab::Camera,
@@ -1218,7 +1220,7 @@ impl KinectTiltApp {
 
     /// 切換視窗顯示與隱藏（縮小至系統匣／從系統匣喚醒）
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
-        self.window_visible = visible;
+        self.window_visible.store(visible, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
         if visible {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1237,7 +1239,8 @@ impl KinectTiltApp {
         while let Ok(action) = self.tray_rx.try_recv() {
             match action {
                 TrayAction::ToggleWindow => {
-                    self.set_window_visible(ctx, !self.window_visible);
+                    let cur = self.window_visible.load(Ordering::SeqCst);
+                    self.set_window_visible(ctx, !cur);
                 }
                 TrayAction::ToggleAwayMask => {
                     self.toggle_away_mask();
