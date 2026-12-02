@@ -57,6 +57,7 @@ pub enum GestureAction {
     LightningStrike,
     EnergySword,
     PlaqueHaoBangBang,
+    FlameAura,
     VolumeUp,
     VolumeDown,
     VolumeMute,
@@ -76,7 +77,8 @@ impl GestureAction {
             (GestureAction::Particles(ParticleKind::ThumbsUp), "特效：按讚圖示"),
             (GestureAction::LightningStrike, "特效：從天而降落雷"),
             (GestureAction::EnergySword, "特效：右手發光長劍 (10秒)"),
-            (GestureAction::PlaqueHaoBangBang, "特效：掉落「好棒棒」扁額"),
+            (GestureAction::PlaqueHaoBangBang, "特效：掉落「好棒棒~」扁額"),
+            (GestureAction::FlameAura, "特效：熊熊火焰鬥氣 (6秒)"),
             (GestureAction::VolumeUp, "系統：音量調大"),
             (GestureAction::VolumeDown, "系統：音量調小"),
             (GestureAction::VolumeMute, "系統：靜音切換"),
@@ -116,7 +118,7 @@ impl Default for GestureSettings {
             enabled: true,
             on_clap: GestureAction::Particles(ParticleKind::Clap),
             on_wave_right: GestureAction::Particles(ParticleKind::Sparkle),
-            on_hands_up: GestureAction::Particles(ParticleKind::Heart),
+            on_hands_up: GestureAction::FlameAura,
             on_hands_on_head: GestureAction::LightningStrike,
             on_right_arm_90: GestureAction::EnergySword,
             on_salute: GestureAction::PlaqueHaoBangBang,
@@ -257,6 +259,11 @@ pub struct GestureRecognizer {
     wave_window_start: Instant,
     last_wave_at: Instant,
 
+    // 雙手舉高（熊熊火焰鬥氣）追蹤狀態
+    hands_up_since: Option<Instant>,
+    hands_up_last_seen: Instant,
+    last_hands_up_at: Instant,
+
     // 雙手抱頭（落雷）追蹤狀態
     hands_on_head_since: Option<Instant>,
     last_hands_on_head_at: Instant,
@@ -266,7 +273,7 @@ pub struct GestureRecognizer {
     right_arm_90_last_seen: Instant,
     last_right_arm_90_at: Instant,
 
-    // 右手敬禮（好棒棒扁額）追蹤狀態
+    // 左手敬禮（好棒棒~扁額）追蹤狀態
     salute_since: Option<Instant>,
     salute_last_seen: Instant,
     last_salute_at: Instant,
@@ -288,6 +295,9 @@ impl GestureRecognizer {
             wave_reversals: 0,
             wave_window_start: past,
             last_wave_at: past,
+            hands_up_since: None,
+            hands_up_last_seen: past,
+            last_hands_up_at: past,
             hands_on_head_since: None,
             last_hands_on_head_at: past,
             right_arm_90_since: None,
@@ -361,9 +371,27 @@ impl GestureRecognizer {
             self.wave_reversals = 0;
         }
 
-        // 3. 雙手抱頭偵測：雙手接近頭部兩側且手肘張開寬於雙手，停留 0.25 秒（已移除雙手舉高避免衝突）
+        // 3. 雙手舉高偵測（雙手高於頭頂且張開距離 > 0.36m，避免與雙手抱頭衝突，停留 0.45 秒）：熊熊火焰鬥氣
         let dist_lh = vec3_dist(skel.hand_left, skel.head);
         let dist_rh = vec3_dist(skel.hand_right, skel.head);
+        let hands_up = skel.hand_left.y > skel.head.y + 0.08
+            && skel.hand_right.y > skel.head.y + 0.08
+            && dist_lh > 0.36
+            && dist_rh > 0.36;
+        if check_hold_with_grace(
+            hands_up,
+            &mut self.hands_up_since,
+            &mut self.hands_up_last_seen,
+            &mut self.last_hands_up_at,
+            now,
+            Duration::from_millis(450),
+            Duration::from_millis(6200),
+        ) && settings.on_hands_up != GestureAction::None
+        {
+            fired.push(("雙手舉高".to_string(), settings.on_hands_up));
+        }
+
+        // 4. 雙手抱頭偵測：雙手接近頭部兩側且手肘張開寬於雙手，停留 0.25 秒
         let elbow_span = vec3_dist(skel.elbow_left, skel.elbow_right);
         let hand_span = vec3_dist(skel.hand_left, skel.hand_right);
         let hands_on_head = dist_lh < 0.34
@@ -386,7 +414,7 @@ impl GestureRecognizer {
             self.hands_on_head_since = None;
         }
 
-        // 4. 右手舉起呈約 90 度（小臂與大臂夾角約 60°~120°）且左手不可舉起，停留 2 秒（含 250ms 骨架防抖寬限）：召喚 10 秒發光長劍
+        // 5. 右手舉起呈約 90 度（小臂與大臂夾角約 60°~120°）且左手不可舉起，停留 2 秒（含 250ms 骨架防抖寬限）：召喚 10 秒發光長劍
         let ux = skel.shoulder_right.x - skel.elbow_right.x;
         let uy = skel.shoulder_right.y - skel.elbow_right.y;
         let uz = skel.shoulder_right.z - skel.elbow_right.z;
@@ -414,11 +442,21 @@ impl GestureRecognizer {
             fired.push(("右手90度舉起".to_string(), settings.on_right_arm_90));
         }
 
-        // 5. 右手摸額頭敬禮偵測：右手接近頭部額頭區、小臂折向頭部（肘角 < 60°，cos > 0.50）、左手不可舉起，停留 2 秒（含 250ms 骨架防抖寬限）
-        let salute = left_hand_down
-            && dist_rh < 0.38
-            && skel.hand_right.y >= skel.head.y - 0.14
-            && cos_elbow > 0.50;
+        // 6. 左手摸額頭敬禮偵測：左手接近頭部額頭區、左小臂折向頭部（肘角 < 65°，cos > 0.42）、右手不可舉起，停留 2 秒（含 250ms 骨架防抖寬限）
+        let lux = skel.shoulder_left.x - skel.elbow_left.x;
+        let luy = skel.shoulder_left.y - skel.elbow_left.y;
+        let luz = skel.shoulder_left.z - skel.elbow_left.z;
+        let lfx = skel.hand_left.x - skel.elbow_left.x;
+        let lfy = skel.hand_left.y - skel.elbow_left.y;
+        let lfz = skel.hand_left.z - skel.elbow_left.z;
+        let lu_len = (lux * lux + luy * luy + luz * luz).sqrt().max(1e-4);
+        let lf_len = (lfx * lfx + lfy * lfy + lfz * lfz).sqrt().max(1e-4);
+        let cos_elbow_left = ((lux * lfx + luy * lfy + luz * lfz) / (lu_len * lf_len)).clamp(-1.0, 1.0);
+        let right_hand_down = skel.hand_right.y < skel.shoulder_center.y;
+        let salute = right_hand_down
+            && dist_lh < 0.42
+            && skel.hand_left.y >= skel.head.y - 0.16
+            && cos_elbow_left > 0.42;
         if check_hold_with_grace(
             salute,
             &mut self.salute_since,
@@ -426,10 +464,10 @@ impl GestureRecognizer {
             &mut self.last_salute_at,
             now,
             Duration::from_millis(2000),
-            Duration::from_millis(3500),
+            Duration::from_millis(4500),
         ) && settings.on_salute != GestureAction::None
         {
-            fired.push(("右手敬禮".to_string(), settings.on_salute));
+            fired.push(("左手敬禮".to_string(), settings.on_salute));
         }
 
         // 7. 自訂靜態姿勢比對（餘弦相似度 >= 0.90 停留 0.35 秒）
@@ -502,8 +540,14 @@ struct EnergySwordEffect {
     trail: Vec<((f32, f32), (f32, f32), f32)>,
 }
 
-/// 「好棒棒」扁額掉落特效實例
+/// 「好棒棒~」扁額掉落特效實例
 struct PlaqueEffect {
+    age: f32,
+    lifetime: f32,
+}
+
+/// 雙手舉起「熊熊火焰鬥氣」輪廓特效實例
+struct FlameAuraEffect {
     age: f32,
     lifetime: f32,
 }
@@ -514,6 +558,7 @@ pub struct ParticleSystem {
     lightning: Option<LightningEffect>,
     sword: Option<EnergySwordEffect>,
     plaque: Option<PlaqueEffect>,
+    flame_aura: Option<FlameAuraEffect>,
     plaque_sprite: Option<Vec<u8>>,
     plaque_w: usize,
     plaque_h: usize,
@@ -522,14 +567,15 @@ pub struct ParticleSystem {
 }
 
 impl ParticleSystem {
-    /// 建立新的粒子與特效系統，並預先點陣化「好棒棒」書法字樣
+    /// 建立新的粒子與特效系統，並預先點陣化「好棒棒~」書法字樣
     pub fn new() -> Self {
-        let (pw, ph, sprite) = rasterize_plaque_text("好棒棒");
+        let (pw, ph, sprite) = rasterize_plaque_text("好棒棒~");
         Self {
             particles: Vec::new(),
             lightning: None,
             sword: None,
             plaque: None,
+            flame_aura: None,
             plaque_sprite: sprite,
             plaque_w: pw,
             plaque_h: ph,
@@ -569,12 +615,25 @@ impl ParticleSystem {
         });
     }
 
-    /// 觸發「好棒棒」扁額由上而下掉落
+    /// 觸發「好棒棒~」扁額由上而下掉落
     pub fn trigger_plaque(&mut self) {
         self.plaque = Some(PlaqueEffect {
             age: 0.0,
             lifetime: 4.2,
         });
+    }
+
+    /// 觸發「熊熊火焰鬥氣」輪廓燃燒特效（持續 6 秒）
+    pub fn trigger_flame_aura(&mut self) {
+        self.flame_aura = Some(FlameAuraEffect {
+            age: 0.0,
+            lifetime: 6.0,
+        });
+    }
+
+    /// 目前是否正處於「熊熊火焰鬥氣」特效期間（供背景執行緒決定是否擷取前景去背輪廓遮罩）
+    pub fn has_active_flame_aura(&self) -> bool {
+        self.flame_aura.is_some()
     }
 
     /// 由畫面底部噴出一批指定種類的浮動圖示粒子
@@ -606,6 +665,7 @@ impl ParticleSystem {
         &mut self,
         rgba: &mut [u8],
         hand_and_elbow_px: Option<((f32, f32), (f32, f32))>,
+        fg_mask: Option<&[u8]>,
     ) {
         let now = Instant::now();
         let dt = now
@@ -616,6 +676,16 @@ impl ParticleSystem {
 
         if rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
             return;
+        }
+
+        // 0. 若啟動「熊熊火焰鬥氣」，先沿著人物肩膀與頭部輪廓疊加燃燒火焰
+        if let Some(aura) = self.flame_aura.as_mut() {
+            aura.age += dt;
+            if aura.age >= aura.lifetime {
+                self.flame_aura = None;
+            } else {
+                render_flame_aura(rgba, fg_mask, aura.age, aura.lifetime);
+            }
         }
 
         // 1. 更新並繪製浮動粒子
@@ -1150,12 +1220,21 @@ fn draw_particle_sprite(
                     }
                 }
                 ParticleKind::ThumbsUp => {
-                    // 藍底圓徽＋白色大拇指剪影
+                    // 藍底圓徽＋袖口＋靠左翹起大拇指＋右側圓潤握拳（避免誤認成中指）
                     let dist = (u * u + v * v).sqrt();
                     if dist < 0.92 {
-                        let fist = u > -0.35 && u < 0.38 && v > -0.1 && v < 0.45;
-                        let thumb = u > -0.15 && u < 0.12 && v > -0.55 && v <= -0.05;
-                        if fist || thumb {
+                        let cuff = u > -0.58 && u < -0.34 && v > -0.02 && v < 0.44;
+                        let fist_body = u >= -0.26 && u <= 0.44 && v >= -0.08 && v <= 0.44;
+                        let fist_round = (u - 0.34).max(0.0).powi(2) + (v - 0.18).powi(2) < 0.14;
+                        let fist = fist_body && (u < 0.28 || fist_round);
+                        // 拇指從拳頭左側向上斜伸而出，指尖圓潤
+                        let thumb_center_u = -0.15 + (-v - 0.10).max(0.0) * 0.18;
+                        let thumb = v >= -0.56
+                            && v <= -0.05
+                            && (u - thumb_center_u).abs() < 0.115;
+                        if cuff {
+                            Some([191, 219, 254])
+                        } else if fist || thumb {
                             Some([255, 255, 255])
                         } else {
                             Some([37, 99, 235])
@@ -1173,6 +1252,104 @@ fn draw_particle_sprite(
                 rgba[idx + 1] = (rgba[idx + 1] as f32 * inv + col[1] as f32 * alpha) as u8;
                 rgba[idx + 2] = (rgba[idx + 2] as f32 * inv + col[2] as f32 * alpha) as u8;
                 rgba[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+/// 沿著人物肩膀與頭部輪廓疊加「熊熊火焰鬥氣」燃燒特效
+fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime: f32) {
+    let fade_in = (age / 0.35).clamp(0.0, 1.0);
+    let fade_out = ((lifetime - age) / 0.60).clamp(0.0, 1.0);
+    let master = fade_in * fade_out;
+    if master <= 0.01 {
+        return;
+    }
+
+    let t = age * 11.5;
+    if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
+        // 透過稀疏向下/斜向採樣前景遮罩，在人物頭部與肩膀外側形成向上竄升的火焰輪廓
+        const OFFSETS: &[(i32, i32, f32)] = &[
+            (0, 4, 1.0),
+            (0, 9, 0.90),
+            (0, 15, 0.72),
+            (0, 22, 0.50),
+            (-5, 5, 0.85),
+            (5, 5, 0.85),
+            (-10, 10, 0.65),
+            (10, 10, 0.65),
+            (-15, 14, 0.45),
+            (15, 14, 0.45),
+        ];
+
+        for y in 0..VCAM_HEIGHT {
+            let row_off = y * VCAM_WIDTH;
+            for x in 0..VCAM_WIDTH {
+                // 僅在人物輪廓外側（或極薄邊緣）燃燒，不遮蔽臉部與身體主體
+                if mask[row_off + x] >= 120 {
+                    continue;
+                }
+                let mut max_prox = 0.0f32;
+                for &(dx, dy, weight) in OFFSETS {
+                    let sx = (x as i32 + dx).clamp(0, VCAM_WIDTH as i32 - 1) as usize;
+                    let sy = (y as i32 + dy).clamp(0, VCAM_HEIGHT as i32 - 1) as usize;
+                    let m = mask[sy * VCAM_WIDTH + sx];
+                    if m >= 135 {
+                        let p = ((m as f32 - 135.0) / 120.0).clamp(0.0, 1.0) * weight;
+                        if p > max_prox {
+                            max_prox = p;
+                        }
+                    }
+                }
+                if max_prox <= 0.02 {
+                    continue;
+                }
+
+                // 動態上升火舌波形擾動
+                let xf = x as f32;
+                let yf = y as f32;
+                let w1 = (xf * 0.085 + yf * 0.055 + t).sin() * 0.5 + 0.5;
+                let w2 = (xf * 0.19 - yf * 0.12 + t * 1.45).cos() * 0.5 + 0.5;
+                let flame = (max_prox * (0.48 + 0.82 * w1 * w2) * master).clamp(0.0, 1.0);
+                if flame <= 0.03 {
+                    continue;
+                }
+
+                // 由外紅橘 → 中金橘 → 內白黃核心漸層
+                let (fr, fg, fb) = if flame > 0.72 {
+                    (255.0, 240.0, 155.0)
+                } else if flame > 0.38 {
+                    (255.0, 145.0, 22.0)
+                } else {
+                    (228.0, 46.0, 8.0)
+                };
+
+                let idx = (row_off + x) * 4;
+                rgba[idx] = (rgba[idx] as f32 + fr * flame * 0.95).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + fg * flame * 0.90).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 + fb * flame * 0.80).min(255.0) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+    } else {
+        // 無去背遮罩時的備援鬥氣效果（於畫面中上方形成向上燃燒的半橢圓火焰光環）
+        let cx = VCAM_WIDTH as f32 * 0.5;
+        let cy = VCAM_HEIGHT as f32 * 0.62;
+        for y in 40..VCAM_HEIGHT {
+            for x in 80..(VCAM_WIDTH - 80) {
+                let nx = (x as f32 - cx) / 150.0;
+                let ny = (y as f32 - cy) / 180.0;
+                let r = (nx * nx + ny * ny).sqrt();
+                if !(0.82..=1.22).contains(&r) {
+                    continue;
+                }
+                let band = (1.0 - ((r - 1.0).abs() / 0.20)).clamp(0.0, 1.0);
+                let w1 = (x as f32 * 0.09 + y as f32 * 0.08 + t).sin() * 0.5 + 0.5;
+                let flame = (band * (0.45 + 0.65 * w1) * master).clamp(0.0, 1.0);
+                let idx = (y * VCAM_WIDTH + x) * 4;
+                rgba[idx] = (rgba[idx] as f32 + 255.0 * flame * 0.85).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + 125.0 * flame * 0.80).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 + 20.0 * flame * 0.70).min(255.0) as u8;
             }
         }
     }
@@ -1205,8 +1382,14 @@ mod tests {
         ps.trigger_lightning(320.0);
         ps.trigger_sword();
         ps.trigger_plaque();
+        ps.trigger_flame_aura();
         let mut frame = vec![20u8; VCAM_WIDTH * VCAM_HEIGHT * 4];
-        ps.update_and_render(&mut frame, Some(((400.0, 280.0), (420.0, 360.0))));
+        let mask = vec![255u8; VCAM_WIDTH * VCAM_HEIGHT];
+        ps.update_and_render(
+            &mut frame,
+            Some(((400.0, 280.0), (420.0, 360.0))),
+            Some(&mask),
+        );
         assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
     }
 }

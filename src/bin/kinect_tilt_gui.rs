@@ -163,6 +163,7 @@ enum WorkerCommand {
     TriggerLightning,
     TriggerSword,
     TriggerPlaque,
+    TriggerFlameAura,
     CaptureCustomPoseFeature,
     CaptureBackground,
     ClearBackground,
@@ -409,6 +410,9 @@ fn update_skeleton_tracking_and_triggers(
             GestureAction::PlaqueHaoBangBang => {
                 particles.trigger_plaque();
             }
+            GestureAction::FlameAura => {
+                particles.trigger_flame_aura();
+            }
             GestureAction::VolumeUp
             | GestureAction::VolumeDown
             | GestureAction::VolumeMute
@@ -626,6 +630,9 @@ fn spawn_capture_worker(
                     WorkerCommand::TriggerPlaque => {
                         particles.trigger_plaque();
                     }
+                    WorkerCommand::TriggerFlameAura => {
+                        particles.trigger_flame_aura();
+                    }
                     WorkerCommand::CaptureCustomPoseFeature => {
                         let feat = match active_capture.as_ref() {
                             Some(ActiveCapture::Kinect(s)) => {
@@ -732,21 +739,26 @@ fn spawn_capture_worker(
                 }
             }
 
-            // 依目前來源讀取 640x480 RGBA8 影格
+            // 依目前來源讀取 640x480 RGBA8 影格（若啟動虛擬背景或火焰鬥氣則同步取得前景輪廓遮罩）
+            let mut has_hw_fg_mask = false;
             let read_outcome = match active_capture.as_mut() {
                 Some(ActiveCapture::Kinect(s)) => {
                     let mirror = mirror_flag.load(Ordering::Relaxed);
                     let got_color = s.read_color_frame_rgba(33, mirror, &mut local_rgba);
-                    if matches!(got_color, Ok(true))
-                        && effects.virtual_bg != VirtualBgMode::Off
-                        && effects.use_kinect_depth_bg
-                    {
+                    let need_hw_mask = (effects.virtual_bg != VirtualBgMode::Off
+                        && effects.use_kinect_depth_bg)
+                        || particles.has_active_flame_aura();
+                    if matches!(got_color, Ok(true)) && need_hw_mask {
                         if s.read_depth_foreground_mask(
                             effects.kinect_depth_max_mm,
                             mirror,
                             &mut depth_mask_buf,
                         ) {
-                            processor.set_depth_mask(&depth_mask_buf);
+                            has_hw_fg_mask = true;
+                            if effects.virtual_bg != VirtualBgMode::Off && effects.use_kinect_depth_bg
+                            {
+                                processor.set_depth_mask(&depth_mask_buf);
+                            }
                         }
                     }
                     got_color
@@ -779,13 +791,20 @@ fn spawn_capture_worker(
                     let using_hw_depth = !is_webcam
                         && effects.virtual_bg != VirtualBgMode::Off
                         && effects.use_kinect_depth_bg;
+                    let mut has_fg_mask = has_hw_fg_mask;
                     if !using_hw_depth {
-                        if effects.virtual_bg != VirtualBgMode::Off
-                            && effects.use_ai_bg
+                        let need_ai_bg = effects.virtual_bg != VirtualBgMode::Off && effects.use_ai_bg;
+                        let need_aura_mask = !has_fg_mask && particles.has_active_flame_aura();
+                        if (need_ai_bg || need_aura_mask)
                             && ai_engine.has_segmentation()
                             && ai_engine.segment_foreground(&local_rgba, &mut depth_mask_buf)
                         {
-                            processor.set_depth_mask(&depth_mask_buf);
+                            has_fg_mask = true;
+                            if need_ai_bg {
+                                processor.set_depth_mask(&depth_mask_buf);
+                            } else {
+                                processor.clear_depth_mask();
+                            }
                         } else {
                             processor.clear_depth_mask();
                         }
@@ -820,7 +839,15 @@ fn spawn_capture_worker(
 
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
-                    particles.update_and_render(&mut local_rgba, latest_hand_elbow_px);
+                    particles.update_and_render(
+                        &mut local_rgba,
+                        latest_hand_elbow_px,
+                        if has_fg_mask {
+                            Some(depth_mask_buf.as_slice())
+                        } else {
+                            None
+                        },
+                    );
 
                     if let Some(session) = vcam.as_ref() {
                         session.push_rgba_frame(&local_rgba);
@@ -2402,12 +2429,20 @@ impl KinectTiltApp {
                         let _ = self.cmd_tx.send(WorkerCommand::TriggerSword);
                     }
                 });
-                if ui
-                    .add_sized([ui.available_width(), 28.0], egui::Button::new("🪧 好棒棒扁額"))
-                    .clicked()
-                {
-                    let _ = self.cmd_tx.send(WorkerCommand::TriggerPlaque);
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("🪧 好棒棒~扁額"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::TriggerPlaque);
+                    }
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("🔥 火焰鬥氣"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::TriggerFlameAura);
+                    }
+                });
             });
 
         ui.add_space(8.0);
@@ -2471,6 +2506,12 @@ impl KinectTiltApp {
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
+                        "gesture_handsup",
+                        "雙手舉高：",
+                        &mut self.config.gestures.on_hands_up,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
                         "gesture_hands_on_head",
                         "雙手抱頭：",
                         &mut self.config.gestures.on_hands_on_head,
@@ -2484,7 +2525,7 @@ impl KinectTiltApp {
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_salute",
-                        "右手敬禮：",
+                        "左手敬禮：",
                         &mut self.config.gestures.on_salute,
                     );
                 });
