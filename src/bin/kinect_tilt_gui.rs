@@ -15,7 +15,7 @@ use kinect_tilt::effects::{
 };
 use kinect_tilt::gestures::{
     CustomPose, GestureAction, GestureRecognizer, GestureSettings, ParticleKind, ParticleSystem,
-    extract_pose_feature, trigger_system_key_action,
+    extract_pose_feature, project_joint_to_color_px, trigger_system_key_action,
 };
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
@@ -159,6 +159,9 @@ enum WorkerCommand {
     UpdateEffects(EffectSettings),
     UpdateGestures(GestureSettings),
     SpawnParticles(ParticleKind),
+    TriggerLightning,
+    TriggerSword,
+    TriggerPlaque,
     CaptureCustomPoseFeature,
     CaptureBackground,
     ClearBackground,
@@ -430,6 +433,10 @@ fn spawn_capture_worker(
             start_vcam_session(&mut vcam, &shared, &ctx);
         }
 
+        // 追蹤最新一幀投影至彩色影像像素的右手掌/手肘座標與頭部 X 座標（供長劍追蹤與落雷定位）
+        let mut latest_hand_elbow_px: Option<((f32, f32), (f32, f32))> = None;
+        let mut latest_head_x: f32 = 320.0;
+
         loop {
             let cmd = if active_capture.is_some() {
                 rx.try_recv().ok()
@@ -532,6 +539,15 @@ fn spawn_capture_worker(
                     }
                     WorkerCommand::SpawnParticles(kind) => {
                         particles.spawn_burst(kind, 12);
+                    }
+                    WorkerCommand::TriggerLightning => {
+                        particles.trigger_lightning(latest_head_x);
+                    }
+                    WorkerCommand::TriggerSword => {
+                        particles.trigger_sword();
+                    }
+                    WorkerCommand::TriggerPlaque => {
+                        particles.trigger_plaque();
                     }
                     WorkerCommand::CaptureCustomPoseFeature => {
                         let feat = if let Some(ActiveCapture::Kinect(s)) = active_capture.as_ref() {
@@ -679,7 +695,7 @@ fn spawn_capture_worker(
 
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
-                    particles.update_and_render(&mut local_rgba);
+                    particles.update_and_render(&mut local_rgba, latest_hand_elbow_px);
 
                     if let Some(session) = vcam.as_ref() {
                         session.push_rgba_frame(&local_rgba);
@@ -720,14 +736,35 @@ fn spawn_capture_worker(
                 let skel_opt = s.read_primary_skeleton();
                 let head_offset = skel_opt.map(|sk| sk.head.y.atan2(sk.head.z).to_degrees());
 
-                // 1. 處理手勢與自訂姿勢識別
+                // 1. 處理手勢與自訂姿勢識別，並更新右手/頭部螢幕投影座標
                 if let Some(skel) = skel_opt.as_ref() {
+                    let mirror = mirror_flag.load(Ordering::Relaxed);
+                    latest_head_x = project_joint_to_color_px(skel.head, mirror)
+                        .map(|(x, _)| x)
+                        .unwrap_or(320.0);
+                    latest_hand_elbow_px = match (
+                        project_joint_to_color_px(skel.hand_right, mirror),
+                        project_joint_to_color_px(skel.elbow_right, mirror),
+                    ) {
+                        (Some(h), Some(e)) => Some((h, e)),
+                        _ => None,
+                    };
+
                     let triggered = recognizer.update(skel, &gestures);
                     for (g_name, action) in triggered {
                         match action {
                             GestureAction::None => {}
                             GestureAction::Particles(kind) => {
                                 particles.spawn_burst(kind, 14);
+                            }
+                            GestureAction::LightningStrike => {
+                                particles.trigger_lightning(latest_head_x);
+                            }
+                            GestureAction::EnergySword => {
+                                particles.trigger_sword();
+                            }
+                            GestureAction::PlaqueHaoBangBang => {
+                                particles.trigger_plaque();
                             }
                             GestureAction::VolumeUp
                             | GestureAction::VolumeDown
@@ -2232,6 +2269,26 @@ impl KinectTiltApp {
                         let _ = self.cmd_tx.send(WorkerCommand::SpawnParticles(ParticleKind::ThumbsUp));
                     }
                 });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("⚡ 落雷"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::TriggerLightning);
+                    }
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("⚔️ 發光長劍"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::TriggerSword);
+                    }
+                });
+                if ui
+                    .add_sized([ui.available_width(), 28.0], egui::Button::new("🪧 好棒棒扁額"))
+                    .clicked()
+                {
+                    let _ = self.cmd_tx.send(WorkerCommand::TriggerPlaque);
+                }
             });
 
         ui.add_space(8.0);
@@ -2288,6 +2345,24 @@ impl KinectTiltApp {
                         "gesture_handsup",
                         "雙手舉高：",
                         &mut self.config.gestures.on_hands_up,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_hands_on_head",
+                        "雙手抱頭：",
+                        &mut self.config.gestures.on_hands_on_head,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_right_arm_90",
+                        "右手90度舉起：",
+                        &mut self.config.gestures.on_right_arm_90,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_salute",
+                        "右手敬禮：",
+                        &mut self.config.gestures.on_salute,
                     );
                 });
             });

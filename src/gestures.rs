@@ -12,11 +12,20 @@
 use crate::kinect::{SkeletonSnapshot, Vector4};
 use kinect_vcam_ipc::{VCAM_HEIGHT, VCAM_WIDTH};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::ptr;
 use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, FW_BOLD, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT, TextOutW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
     VK_MEDIA_PLAY_PAUSE, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
+use windows::core::PCWSTR;
 
 /// 浮動粒子圖示種類
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +54,9 @@ pub enum GestureAction {
     #[default]
     None,
     Particles(ParticleKind),
+    LightningStrike,
+    EnergySword,
+    PlaqueHaoBangBang,
     VolumeUp,
     VolumeDown,
     VolumeMute,
@@ -62,6 +74,9 @@ impl GestureAction {
             (GestureAction::Particles(ParticleKind::Heart), "特效：漂浮愛心"),
             (GestureAction::Particles(ParticleKind::Sparkle), "特效：閃耀星星"),
             (GestureAction::Particles(ParticleKind::ThumbsUp), "特效：按讚圖示"),
+            (GestureAction::LightningStrike, "特效：從天而降落雷"),
+            (GestureAction::EnergySword, "特效：右手發光長劍 (5秒)"),
+            (GestureAction::PlaqueHaoBangBang, "特效：掉落「好棒棒」扁額"),
             (GestureAction::VolumeUp, "系統：音量調大"),
             (GestureAction::VolumeDown, "系統：音量調小"),
             (GestureAction::VolumeMute, "系統：靜音切換"),
@@ -89,6 +104,9 @@ pub struct GestureSettings {
     pub on_clap: GestureAction,
     pub on_wave_right: GestureAction,
     pub on_hands_up: GestureAction,
+    pub on_hands_on_head: GestureAction,
+    pub on_right_arm_90: GestureAction,
+    pub on_salute: GestureAction,
     pub custom_poses: Vec<CustomPose>,
 }
 
@@ -99,6 +117,9 @@ impl Default for GestureSettings {
             on_clap: GestureAction::Particles(ParticleKind::Clap),
             on_wave_right: GestureAction::Particles(ParticleKind::Sparkle),
             on_hands_up: GestureAction::Particles(ParticleKind::Heart),
+            on_hands_on_head: GestureAction::LightningStrike,
+            on_right_arm_90: GestureAction::EnergySword,
+            on_salute: GestureAction::PlaqueHaoBangBang,
             custom_poses: Vec::new(),
         }
     }
@@ -214,6 +235,18 @@ pub struct GestureRecognizer {
     hands_up_since: Option<Instant>,
     last_hands_up_at: Instant,
 
+    // 雙手抱頭（落雷）追蹤狀態
+    hands_on_head_since: Option<Instant>,
+    last_hands_on_head_at: Instant,
+
+    // 右手舉起呈 90 度（發光長劍）追蹤狀態
+    right_arm_90_since: Option<Instant>,
+    last_right_arm_90_at: Instant,
+
+    // 右手敬禮（好棒棒扁額）追蹤狀態
+    salute_since: Option<Instant>,
+    last_salute_at: Instant,
+
     // 自訂姿勢追蹤狀態（索引對應 GestureSettings::custom_poses）
     pose_hold_since: Vec<Option<Instant>>,
     pose_last_fired: Vec<Instant>,
@@ -233,6 +266,12 @@ impl GestureRecognizer {
             last_wave_at: past,
             hands_up_since: None,
             last_hands_up_at: past,
+            hands_on_head_since: None,
+            last_hands_on_head_at: past,
+            right_arm_90_since: None,
+            last_right_arm_90_at: past,
+            salute_since: None,
+            last_salute_at: past,
             pose_hold_since: Vec::new(),
             pose_last_fired: Vec::new(),
         }
@@ -316,7 +355,79 @@ impl GestureRecognizer {
             self.hands_up_since = None;
         }
 
-        // 4. 自訂靜態姿勢比對（餘弦相似度 >= 0.90 停留 0.35 秒）
+        // 4. 雙手抱頭偵測：雙手接近頭部兩側且手肘張開寬於雙手，停留 0.25 秒
+        let dist_lh = vec3_dist(skel.hand_left, skel.head);
+        let dist_rh = vec3_dist(skel.hand_right, skel.head);
+        let elbow_span = vec3_dist(skel.elbow_left, skel.elbow_right);
+        let hand_span = vec3_dist(skel.hand_left, skel.hand_right);
+        let hands_on_head = dist_lh < 0.34
+            && dist_rh < 0.34
+            && skel.hand_left.y >= skel.shoulder_center.y + 0.04
+            && skel.hand_right.y >= skel.shoulder_center.y + 0.04
+            && elbow_span > hand_span * 1.12;
+        if hands_on_head {
+            let since = self.hands_on_head_since.get_or_insert(now);
+            if now.duration_since(*since) >= Duration::from_millis(250)
+                && now.duration_since(self.last_hands_on_head_at) >= Duration::from_millis(2200)
+            {
+                self.last_hands_on_head_at = now;
+                self.hands_on_head_since = None;
+                if settings.on_hands_on_head != GestureAction::None {
+                    fired.push(("雙手抱頭".to_string(), settings.on_hands_on_head));
+                }
+            }
+        } else {
+            self.hands_on_head_since = None;
+        }
+
+        // 5. 右手舉起呈約 90 度（小臂與大臂夾角約 60°~120°）：召喚發光長劍
+        let ux = skel.shoulder_right.x - skel.elbow_right.x;
+        let uy = skel.shoulder_right.y - skel.elbow_right.y;
+        let uz = skel.shoulder_right.z - skel.elbow_right.z;
+        let fx = skel.hand_right.x - skel.elbow_right.x;
+        let fy = skel.hand_right.y - skel.elbow_right.y;
+        let fz = skel.hand_right.z - skel.elbow_right.z;
+        let u_len = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-4);
+        let f_len = (fx * fx + fy * fy + fz * fz).sqrt().max(1e-4);
+        let cos_elbow = ((ux * fx + uy * fy + uz * fz) / (u_len * f_len)).clamp(-1.0, 1.0);
+        let arm_90 = skel.hand_right.y > skel.elbow_right.y + 0.08
+            && skel.elbow_right.y >= skel.shoulder_right.y - 0.14
+            && cos_elbow.abs() <= 0.50;
+        if arm_90 {
+            let since = self.right_arm_90_since.get_or_insert(now);
+            if now.duration_since(*since) >= Duration::from_millis(250)
+                && now.duration_since(self.last_right_arm_90_at) >= Duration::from_millis(5200)
+            {
+                self.last_right_arm_90_at = now;
+                self.right_arm_90_since = None;
+                if settings.on_right_arm_90 != GestureAction::None {
+                    fired.push(("右手90度舉起".to_string(), settings.on_right_arm_90));
+                }
+            }
+        } else {
+            self.right_arm_90_since = None;
+        }
+
+        // 6. 右手額頭敬禮偵測：右手接近頭部、左手自然放下，停留 0.30 秒
+        let salute = dist_rh < 0.28
+            && skel.hand_right.y >= skel.head.y - 0.10
+            && skel.hand_left.y < skel.shoulder_center.y;
+        if salute {
+            let since = self.salute_since.get_or_insert(now);
+            if now.duration_since(*since) >= Duration::from_millis(300)
+                && now.duration_since(self.last_salute_at) >= Duration::from_millis(3500)
+            {
+                self.last_salute_at = now;
+                self.salute_since = None;
+                if settings.on_salute != GestureAction::None {
+                    fired.push(("右手敬禮".to_string(), settings.on_salute));
+                }
+            }
+        } else {
+            self.salute_since = None;
+        }
+
+        // 7. 自訂靜態姿勢比對（餘弦相似度 >= 0.90 停留 0.35 秒）
         let pose_len = settings.custom_poses.len();
         if self.pose_hold_since.len() != pose_len {
             self.pose_hold_since.resize(pose_len, None);
@@ -369,18 +480,54 @@ struct Particle {
     lifetime: f32,
 }
 
-/// 640x480 畫面疊加粒子特效系統（於每次影像輸出最後階段繪製，所有通話參與者都能看到）
+/// 落雷特效實例（由上而下劈落的分岔電光）
+struct LightningEffect {
+    age: f32,
+    lifetime: f32,
+    target_x: f32,
+    seed: u64,
+}
+
+/// 右手發光長劍特效實例（持續 5 秒，跟隨拳頭與前臂方向揮動）
+struct EnergySwordEffect {
+    age: f32,
+    lifetime: f32,
+    last_hand_px: (f32, f32),
+    last_dir: (f32, f32),
+    trail: Vec<((f32, f32), (f32, f32), f32)>,
+}
+
+/// 「好棒棒」扁額掉落特效實例
+struct PlaqueEffect {
+    age: f32,
+    lifetime: f32,
+}
+
+/// 640x480 畫面疊加粒子與手勢特效系統（所有通話參與者都能看到）
 pub struct ParticleSystem {
     particles: Vec<Particle>,
+    lightning: Option<LightningEffect>,
+    sword: Option<EnergySwordEffect>,
+    plaque: Option<PlaqueEffect>,
+    plaque_sprite: Option<Vec<u8>>,
+    plaque_w: usize,
+    plaque_h: usize,
     rng_seed: u64,
     last_tick: Instant,
 }
 
 impl ParticleSystem {
-    /// 建立新的粒子系統
+    /// 建立新的粒子與特效系統，並預先點陣化「好棒棒」書法字樣
     pub fn new() -> Self {
+        let (pw, ph, sprite) = rasterize_plaque_text("好棒棒");
         Self {
             particles: Vec::new(),
+            lightning: None,
+            sword: None,
+            plaque: None,
+            plaque_sprite: sprite,
+            plaque_w: pw,
+            plaque_h: ph,
             rng_seed: 0x9E37_79B9_7F4A_7C15,
             last_tick: Instant::now(),
         }
@@ -392,6 +539,37 @@ impl ParticleSystem {
         self.rng_seed ^= self.rng_seed >> 7;
         self.rng_seed ^= self.rng_seed << 17;
         ((self.rng_seed & 0xFFFF) as f32) / 65535.0
+    }
+
+    /// 觸發由上而下的落雷特效（`target_x` 為落雷目標水平座標）
+    pub fn trigger_lightning(&mut self, target_x: f32) {
+        self.rng_seed ^= 0x517C_C1B7_2722_0A95;
+        self.lightning = Some(LightningEffect {
+            age: 0.0,
+            lifetime: 1.05,
+            target_x: target_x.clamp(120.0, VCAM_WIDTH as f32 - 120.0),
+            seed: self.rng_seed,
+        });
+        self.spawn_burst(ParticleKind::Sparkle, 10);
+    }
+
+    /// 召喚右手發光長劍（持續 5 秒，跟隨拳頭動作揮動）
+    pub fn trigger_sword(&mut self) {
+        self.sword = Some(EnergySwordEffect {
+            age: 0.0,
+            lifetime: 5.0,
+            last_hand_px: (420.0, 310.0),
+            last_dir: (-0.35, -0.94),
+            trail: Vec::new(),
+        });
+    }
+
+    /// 觸發「好棒棒」扁額由上而下掉落
+    pub fn trigger_plaque(&mut self) {
+        self.plaque = Some(PlaqueEffect {
+            age: 0.0,
+            lifetime: 4.2,
+        });
     }
 
     /// 由畫面底部噴出一批指定種類的浮動圖示粒子
@@ -418,16 +596,24 @@ impl ParticleSystem {
         }
     }
 
-    /// 更新粒子物理座標並直接疊加繪製至 640x480 RGBA8 影格
-    pub fn update_and_render(&mut self, rgba: &mut [u8]) {
+    /// 更新所有粒子與特效狀態，並將畫面直接疊加繪製至 640x480 RGBA8 影格
+    pub fn update_and_render(
+        &mut self,
+        rgba: &mut [u8],
+        hand_and_elbow_px: Option<((f32, f32), (f32, f32))>,
+    ) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.001, 0.1);
+        let dt = now
+            .duration_since(self.last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
         self.last_tick = now;
 
-        if self.particles.is_empty() || rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
+        if rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
             return;
         }
 
+        // 1. 更新並繪製浮動粒子
         for p in &mut self.particles {
             p.age += dt;
             p.y += p.vy * dt;
@@ -443,6 +629,450 @@ impl ParticleSystem {
             };
             let cx = p.x + p.sway_phase.sin() * p.sway_amp;
             draw_particle_sprite(rgba, p.kind, cx, p.y, p.scale, alpha);
+        }
+
+        // 2. 更新並繪製「從上而下落雷」
+        if let Some(bolt) = self.lightning.as_mut() {
+            bolt.age += dt;
+            if bolt.age >= bolt.lifetime {
+                self.lightning = None;
+            } else {
+                render_lightning_effect(rgba, bolt);
+            }
+        }
+
+        // 3. 更新並繪製「右手發光長劍」（跟隨拳頭揮動，5 秒後自動消失）
+        if let Some(sword) = self.sword.as_mut() {
+            sword.age += dt;
+            if sword.age >= sword.lifetime {
+                self.sword = None;
+            } else {
+                if let Some((hand_px, elbow_px)) = hand_and_elbow_px {
+                    // 平滑追蹤拳頭位置與前臂指向
+                    sword.last_hand_px.0 = sword.last_hand_px.0 * 0.35 + hand_px.0 * 0.65;
+                    sword.last_hand_px.1 = sword.last_hand_px.1 * 0.35 + hand_px.1 * 0.65;
+                    let dx = hand_px.0 - elbow_px.0;
+                    let dy = hand_px.1 - elbow_px.1;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len > 8.0 {
+                        let nx = dx / len;
+                        let ny = dy / len;
+                        sword.last_dir.0 = sword.last_dir.0 * 0.35 + nx * 0.65;
+                        sword.last_dir.1 = sword.last_dir.1 * 0.35 + ny * 0.65;
+                        let dlen = (sword.last_dir.0.powi(2) + sword.last_dir.1.powi(2))
+                            .sqrt()
+                            .max(1e-4);
+                        sword.last_dir.0 /= dlen;
+                        sword.last_dir.1 /= dlen;
+                    }
+                }
+                render_energy_sword(rgba, sword, dt);
+            }
+        }
+
+        // 4. 更新並繪製「好棒棒扁額」
+        if let Some(plaque) = self.plaque.as_mut() {
+            plaque.age += dt;
+            if plaque.age >= plaque.lifetime {
+                self.plaque = None;
+            } else {
+                render_plaque_effect(
+                    rgba,
+                    plaque,
+                    self.plaque_sprite.as_deref(),
+                    self.plaque_w,
+                    self.plaque_h,
+                );
+            }
+        }
+    }
+}
+
+/// 將 Kinect 3D 骨架座標（公尺）投影至 640x480 彩色畫面像素座標
+pub fn project_joint_to_color_px(joint: Vector4, mirror_horizontal: bool) -> Option<(f32, f32)> {
+    if joint.z <= 0.25 {
+        return None;
+    }
+    const FOCAL: f32 = 531.15;
+    let raw_x = 320.0 + (joint.x / joint.z) * FOCAL;
+    let cy = 240.0 - (joint.y / joint.z) * FOCAL;
+    let cx = if mirror_horizontal {
+        639.0 - raw_x
+    } else {
+        raw_x
+    };
+    Some((
+        cx.clamp(20.0, VCAM_WIDTH as f32 - 20.0),
+        cy.clamp(20.0, VCAM_HEIGHT as f32 - 20.0),
+    ))
+}
+
+/// 繪製從天而降的閃耀分岔落雷特效
+fn render_lightning_effect(rgba: &mut [u8], bolt: &LightningEffect) {
+    let progress = (bolt.age / bolt.lifetime).clamp(0.0, 1.0);
+    // 閃光強度：前 0.15 秒爆亮，接著脈衝衰減
+    let flicker = ((bolt.age * 42.0).sin() * 0.25 + 0.75).clamp(0.3, 1.0);
+    let intensity = if progress < 0.14 {
+        1.0
+    } else {
+        (1.0 - (progress - 0.14) / 0.86).powf(1.3) * flicker
+    };
+
+    // 初期全畫面微藍白閃電曝光閃爍
+    if bolt.age < 0.14 {
+        let flash = (1.0 - bolt.age / 0.14) * 0.36;
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = (px[0] as f32 + 190.0 * flash).min(255.0) as u8;
+            px[1] = (px[1] as f32 + 225.0 * flash).min(255.0) as u8;
+            px[2] = (px[2] as f32 + 255.0 * flash).min(255.0) as u8;
+        }
+    }
+
+    // 產生 18 段鋸齒主閃電路徑（由 y=0 直劈 y=450）
+    let mut s = bolt.seed ^ ((bolt.age * 16.0) as u64).wrapping_mul(0x9E37_79B9);
+    let mut next_r = || -> f32 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s & 0xFFFF) as f32) / 65535.0
+    };
+
+    let segments = 18usize;
+    let mut pts = Vec::with_capacity(segments + 1);
+    let start_x = bolt.target_x + (next_r() - 0.5) * 30.0;
+    pts.push((start_x, 0.0f32));
+
+    for i in 1..=segments {
+        let t = i as f32 / segments as f32;
+        let y = t * 450.0;
+        let jitter = (1.0 - t * 0.4) * 58.0;
+        let x = (bolt.target_x + (next_r() - 0.5) * jitter).clamp(20.0, VCAM_WIDTH as f32 - 20.0);
+        pts.push((x, y));
+    }
+
+    // 先畫外層電光藍暈，再畫純白核心
+    for w in 0..segments {
+        let (x0, y0) = pts[w];
+        let (x1, y1) = pts[w + 1];
+        draw_glow_segment(rgba, x0, y0, x1, y1, 10.0, [56, 189, 248], intensity * 0.65);
+        draw_glow_segment(rgba, x0, y0, x1, y1, 4.5, [186, 230, 253], intensity * 0.9);
+        draw_glow_segment(rgba, x0, y0, x1, y1, 2.0, [255, 255, 255], intensity);
+
+        // 隨機分岔小閃電
+        if w % 3 == 1 && w < segments - 2 {
+            let bx = x1 + (if next_r() > 0.5 { 1.0 } else { -1.0 }) * (45.0 + next_r() * 45.0);
+            let by = (y1 + 55.0 + next_r() * 40.0).min(470.0);
+            draw_glow_segment(rgba, x1, y1, bx, by, 5.5, [129, 140, 248], intensity * 0.55);
+            draw_glow_segment(rgba, x1, y1, bx, by, 1.8, [255, 255, 255], intensity * 0.85);
+        }
+    }
+}
+
+/// 繪製跟隨右手拳頭揮動的炫酷發光能量長劍（含劍氣殘影、金屬護手與雙層電漿劍刃）
+fn render_energy_sword(rgba: &mut [u8], sword: &mut EnergySwordEffect, dt: f32) {
+    let fade = if sword.age < 0.25 {
+        sword.age / 0.25
+    } else if sword.age > sword.lifetime - 0.55 {
+        ((sword.lifetime - sword.age) / 0.55).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let pulse = 0.86 + 0.14 * (sword.age * 10.0).sin();
+    let alpha = fade * pulse;
+
+    let (hx, hy) = sword.last_hand_px;
+    let (dx, dy) = sword.last_dir;
+    let px = -dy; // 法線向量（垂直劍身）
+    let py = dx;
+
+    let blade_len = 195.0_f32;
+    let guard_x = hx + dx * 20.0;
+    let guard_y = hy + dy * 20.0;
+    let tip_x = guard_x + dx * blade_len;
+    let tip_y = guard_y + dy * blade_len;
+
+    // 紀錄劍氣揮動殘影
+    sword.trail.push(((guard_x, guard_y), (tip_x, tip_y), 0.22));
+    for item in &mut sword.trail {
+        item.2 -= dt;
+    }
+    sword.trail.retain(|item| item.2 > 0.0);
+
+    // 繪製揮動殘影光弧
+    for (g, t, rem) in &sword.trail {
+        let tr_alpha = (*rem / 0.22).clamp(0.0, 1.0) * 0.26 * alpha;
+        draw_glow_segment(rgba, g.0, g.1, t.0, t.1, 14.0, [14, 165, 233], tr_alpha);
+    }
+
+    // 1. 劍柄（位於拳頭處）與底部能量寶石
+    let pommel_x = hx - dx * 22.0;
+    let pommel_y = hy - dy * 22.0;
+    draw_glow_segment(rgba, pommel_x, pommel_y, guard_x, guard_y, 5.5, [30, 41, 59], alpha);
+    draw_glow_segment(rgba, pommel_x, pommel_y, pommel_x + dx * 2.0, pommel_y + dy * 2.0, 7.0, [56, 189, 248], alpha);
+
+    // 2. 雙翼科技感護手（金色與亮銀邊框）
+    let wing = 26.0_f32;
+    let g1x = guard_x + px * wing - dx * 6.0;
+    let g1y = guard_y + py * wing - dy * 6.0;
+    let g2x = guard_x - px * wing - dx * 6.0;
+    let g2y = guard_y - py * wing - dy * 6.0;
+    draw_glow_segment(rgba, g1x, g1y, g2x, g2y, 6.5, [245, 158, 11], alpha);
+    draw_glow_segment(rgba, g1x, g1y, g2x, g2y, 3.0, [254, 240, 138], alpha);
+
+    // 3. 能量長劍主體（外層電漿青藍光暈 + 中層能量刃 + 純白高能劍脊）
+    draw_glow_segment(rgba, guard_x, guard_y, tip_x, tip_y, 17.0, [14, 165, 233], alpha * 0.48);
+    draw_glow_segment(rgba, guard_x, guard_y, tip_x, tip_y, 9.5, [56, 189, 248], alpha * 0.85);
+    draw_glow_segment(rgba, guard_x, guard_y, tip_x, tip_y, 4.2, [224, 242, 254], alpha);
+    draw_glow_segment(rgba, guard_x, guard_y, tip_x, tip_y, 1.8, [255, 255, 255], alpha);
+}
+
+/// 繪製由上而下彈跳落下的傳統紅木金框「好棒棒」扁額
+fn render_plaque_effect(
+    rgba: &mut [u8],
+    plaque: &PlaqueEffect,
+    text_sprite: Option<&[u8]>,
+    tw: usize,
+    th: usize,
+) {
+    // 掉落彈跳緩動曲線（0.0 ~ 0.65 秒落下並微幅回彈，最後 0.5 秒淡出）
+    let drop_t = (plaque.age / 0.65).clamp(0.0, 1.0);
+    let bounce_y = if drop_t < 0.7 {
+        let k = drop_t / 0.7;
+        -115.0 + 145.0 * (k * k)
+    } else {
+        let k = (drop_t - 0.7) / 0.3;
+        30.0 - (k * std::f32::consts::PI).sin() * 14.0 * (1.0 - k * 0.5)
+    };
+    let alpha = if plaque.age > plaque.lifetime - 0.5 {
+        ((plaque.lifetime - plaque.age) / 0.5).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let pw = 290isize;
+    let ph = 96isize;
+    let x0 = (VCAM_WIDTH as isize - pw) / 2;
+    let y0 = bounce_y.round() as isize;
+
+    // 繪製兩條懸掛金鍊
+    for chain_x in [x0 + 38, x0 + pw - 38] {
+        if y0 > 0 {
+            draw_glow_segment(
+                rgba,
+                chain_x as f32,
+                0.0,
+                chain_x as f32,
+                y0 as f32,
+                2.5,
+                [245, 158, 11],
+                alpha,
+            );
+        }
+    }
+
+    // 繪製紅木底板與雙層金框
+    for py in y0.max(0)..(y0 + ph).min(VCAM_HEIGHT as isize) {
+        let ly = py - y0;
+        for px in x0.max(0)..(x0 + pw).min(VCAM_WIDTH as isize) {
+            let lx = px - x0;
+            let outer_border = lx < 5 || lx >= pw - 5 || ly < 5 || ly >= ph - 5;
+            let inner_border = (lx >= 9 && lx < pw - 9 && (ly == 9 || ly == ph - 10))
+                || (ly >= 9 && ly < ph - 9 && (lx == 9 || lx == pw - 10));
+
+            let col = if outer_border {
+                [245, 158, 11] // 外金框
+            } else if inner_border {
+                [253, 224, 71] // 內金線
+            } else {
+                // 紅木紋理漸層
+                let grain = ((ly * 3 + lx / 8) % 7) as u8;
+                [88 + grain, 28 + grain / 2, 22, ]
+            };
+
+            let idx = ((py as usize) * VCAM_WIDTH + (px as usize)) * 4;
+            let inv = 1.0 - alpha;
+            rgba[idx] = (rgba[idx] as f32 * inv + col[0] as f32 * alpha) as u8;
+            rgba[idx + 1] = (rgba[idx + 1] as f32 * inv + col[1] as f32 * alpha) as u8;
+            rgba[idx + 2] = (rgba[idx + 2] as f32 * inv + col[2] as f32 * alpha) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    // 疊加「好棒棒」金色書法字樣
+    if let Some(sprite) = text_sprite {
+        let sx0 = x0 + (pw - tw as isize) / 2;
+        let sy0 = y0 + (ph - th as isize) / 2;
+        for ty in 0..th {
+            let py = sy0 + ty as isize;
+            if py < 0 || py >= VCAM_HEIGHT as isize {
+                continue;
+            }
+            for tx in 0..tw {
+                let px = sx0 + tx as isize;
+                if px < 0 || px >= VCAM_WIDTH as isize {
+                    continue;
+                }
+                let s_idx = (ty * tw + tx) * 4;
+                let sa = (sprite[s_idx + 3] as f32 / 255.0) * alpha;
+                if sa > 0.02 {
+                    let d_idx = ((py as usize) * VCAM_WIDTH + (px as usize)) * 4;
+                    let inv = 1.0 - sa;
+                    rgba[d_idx] = (rgba[d_idx] as f32 * inv + sprite[s_idx] as f32 * sa) as u8;
+                    rgba[d_idx + 1] =
+                        (rgba[d_idx + 1] as f32 * inv + sprite[s_idx + 1] as f32 * sa) as u8;
+                    rgba[d_idx + 2] =
+                        (rgba[d_idx + 2] as f32 * inv + sprite[s_idx + 2] as f32 * sa) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// 利用 Windows GDI 離線渲染清晰繁體中文扁額金字（預先執行一次，零執行期開銷）
+fn rasterize_plaque_text(text: &str) -> (usize, usize, Option<Vec<u8>>) {
+    const W: i32 = 240;
+    const H: i32 = 68;
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: W,
+            biHeight: -H,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut std::ffi::c_void = ptr::null_mut();
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.is_invalid() {
+        return (W as usize, H as usize, None);
+    }
+
+    let Ok(hbm) = (unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) })
+    else {
+        unsafe {
+            let _ = DeleteDC(hdc);
+        }
+        return (W as usize, H as usize, None);
+    };
+
+    if bits_ptr.is_null() {
+        unsafe {
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(hdc);
+        }
+        return (W as usize, H as usize, None);
+    }
+
+    let old_bm = unsafe { SelectObject(hdc, hbm) };
+    let font_name: Vec<u16> = OsStr::new("Microsoft JhengHei")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let hfont = unsafe {
+        CreateFontW(
+            56,
+            0,
+            0,
+            0,
+            FW_BOLD.0 as i32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4, // ANTIALIASED_QUALITY
+            0,
+            PCWSTR(font_name.as_ptr()),
+        )
+    };
+    let old_font = unsafe { SelectObject(hdc, hfont) };
+
+    let wide_text: Vec<u16> = OsStr::new(text).encode_wide().collect();
+    unsafe {
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        // 用純白繪製取得亮度作為 Alpha 遮罩，後續轉成亮金色字樣
+        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+        let _ = TextOutW(hdc, 36, 6, &wide_text);
+    }
+
+    let total = (W * H) as usize;
+    let raw = unsafe { std::slice::from_raw_parts(bits_ptr as *const u8, total * 4) };
+    let mut sprite = vec![0u8; total * 4];
+    for i in 0..total {
+        let intensity = raw[i * 4]; // 白字在黑底上的亮度即為覆蓋率
+        if intensity > 12 {
+            sprite[i * 4] = 253;     // R (金黃色)
+            sprite[i * 4 + 1] = 224; // G
+            sprite[i * 4 + 2] = 71;  // B
+            sprite[i * 4 + 3] = intensity;
+        }
+    }
+
+    unsafe {
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(hfont);
+        SelectObject(hdc, old_bm);
+        let _ = DeleteObject(hbm);
+        let _ = DeleteDC(hdc);
+    }
+
+    (W as usize, H as usize, Some(sprite))
+}
+
+/// 繪製帶柔和邊緣發光的線段（供落雷與發光長劍使用）
+fn draw_glow_segment(
+    rgba: &mut [u8],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    if alpha <= 0.01 {
+        return;
+    }
+    let min_x = (x0.min(x1) - radius).floor().max(0.0) as usize;
+    let max_x = (x0.max(x1) + radius)
+        .ceil()
+        .min((VCAM_WIDTH - 1) as f32) as usize;
+    let min_y = (y0.min(y1) - radius).floor().max(0.0) as usize;
+    let max_y = (y0.max(y1) + radius)
+        .ceil()
+        .min((VCAM_HEIGHT - 1) as f32) as usize;
+
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let len_sq = vx * vx + vy * vy;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let wx = px as f32 - x0;
+            let wy = py as f32 - y0;
+            let t = if len_sq > 1e-4 {
+                ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = x0 + t * vx;
+            let cy = y0 + t * vy;
+            let dist = ((px as f32 - cx).powi(2) + (py as f32 - cy).powi(2)).sqrt();
+            if dist < radius {
+                let falloff = (1.0 - dist / radius).powf(0.8) * alpha;
+                let idx = (py * VCAM_WIDTH + px) * 4;
+                let inv = 1.0 - falloff;
+                rgba[idx] = (rgba[idx] as f32 * inv + color[0] as f32 * falloff) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 * inv + color[1] as f32 * falloff) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 * inv + color[2] as f32 * falloff) as u8;
+                rgba[idx + 3] = 255;
+            }
         }
     }
 }
@@ -567,8 +1197,11 @@ mod tests {
 
         let mut ps = ParticleSystem::new();
         ps.spawn_burst(ParticleKind::Clap, 8);
+        ps.trigger_lightning(320.0);
+        ps.trigger_sword();
+        ps.trigger_plaque();
         let mut frame = vec![20u8; VCAM_WIDTH * VCAM_HEIGHT * 4];
-        ps.update_and_render(&mut frame);
+        ps.update_and_render(&mut frame, Some(((400.0, 280.0), (420.0, 360.0))));
         assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
     }
 }
