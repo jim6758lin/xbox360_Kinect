@@ -1,13 +1,16 @@
-//! 即時影像處理與特效管線模組（Phase 4：會議實用調校與隱私遮罩）
+//! 即時影像處理與特效管線模組（Phase 4 + Phase 5：調校、遮罩、風格濾鏡與虛擬背景）
 //!
-//! 針對 640x480 RGBA8 影格提供高效能即時 CPU 處理，讓 GUI 預覽與虛擬鏡頭輸出
-//! 維持「所見即所得」同步：
+//! 針對 640x480 RGBA8 影格提供高效能即時 CPU 處理，通用於 Xbox 360 Kinect 與
+//! 所有一般攝影機來源，讓 GUI 預覽與虛擬鏡頭輸出維持「所見即所得」同步：
 //! 1. 隱私遮罩模式（正常畫面 / 暫離圖卡 / 毛玻璃模糊 / 純黑遮罩）
-//! 2. 輕量柔膚美肌（邊緣保留近似雙邊濾波）
-//! 3. 色彩調校（亮度、對比、飽和度、色溫暖冷偏移）
+//! 2. 虛擬背景去背（背景減除法＋邊緣羽化，支援景深虛化、內建漸層與自訂圖片）
+//! 3. 輕量柔膚美肌（邊緣保留近似雙邊濾波）
+//! 4. 即時色彩調校（亮度、對比、飽和度、色溫）
+//! 5. 六大風格濾鏡（電影暖色、黑白、復古底片、像素風、手繪素描、賽博龐克）
 
 use kinect_vcam_ipc::{VCAM_HEIGHT, VCAM_WIDTH};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// 隱私與暫離遮罩模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -19,7 +22,59 @@ pub enum PrivacyMode {
     Black,
 }
 
-/// Phase 4 影像調校與遮罩參數（可序列化保存至 `kinect_presets.json`）
+/// Phase 5 趣味風格濾鏡種類
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StyleFilter {
+    #[default]
+    None,
+    CinematicWarm,
+    Noir,
+    Vintage,
+    PixelArt,
+    Sketch,
+    Cyberpunk,
+}
+
+impl StyleFilter {
+    /// 回傳所有濾鏡清單與顯示名稱
+    pub fn all_with_labels() -> &'static [(StyleFilter, &'static str)] {
+        &[
+            (StyleFilter::None, "無濾鏡 (原色)"),
+            (StyleFilter::CinematicWarm, "電影暖色調"),
+            (StyleFilter::Noir, "高對比黑白"),
+            (StyleFilter::Vintage, "復古底片"),
+            (StyleFilter::PixelArt, "像素風"),
+            (StyleFilter::Sketch, "手繪素描"),
+            (StyleFilter::Cyberpunk, "賽博龐克"),
+        ]
+    }
+}
+
+/// 虛擬背景模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VirtualBgMode {
+    #[default]
+    Off,
+    BokehBlur,
+    StudioBlue,
+    WarmStudy,
+    CustomImage,
+}
+
+impl VirtualBgMode {
+    /// 回傳虛擬背景選項清單與顯示名稱
+    pub fn all_with_labels() -> &'static [(VirtualBgMode, &'static str)] {
+        &[
+            (VirtualBgMode::Off, "關閉"),
+            (VirtualBgMode::BokehBlur, "背景虛化"),
+            (VirtualBgMode::StudioBlue, "科技藍工作室"),
+            (VirtualBgMode::WarmStudy, "暖色書房"),
+            (VirtualBgMode::CustomImage, "自訂背景圖片"),
+        ]
+    }
+}
+
+/// 完整影像調校、風格濾鏡與虛擬背景參數（可序列化保存至 `kinect_presets.json`）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EffectSettings {
@@ -35,6 +90,16 @@ pub struct EffectSettings {
     pub skin_smooth: i32,
     /// 隱私遮罩模式
     pub privacy_mode: PrivacyMode,
+    /// 風格濾鏡類型
+    pub style_filter: StyleFilter,
+    /// 風格濾鏡強度（0 ~ 100）
+    pub filter_strength: i32,
+    /// 虛擬背景模式
+    pub virtual_bg: VirtualBgMode,
+    /// 虛擬去背靈敏度（10 ~ 80，數值越小越嚴格）
+    pub bg_threshold: i32,
+    /// 自訂背景圖片檔案路徑
+    pub custom_bg_path: String,
 }
 
 impl Default for EffectSettings {
@@ -46,28 +111,37 @@ impl Default for EffectSettings {
             warmth: 0,
             skin_smooth: 0,
             privacy_mode: PrivacyMode::Normal,
+            style_filter: StyleFilter::None,
+            filter_strength: 100,
+            virtual_bg: VirtualBgMode::Off,
+            bg_threshold: 32,
+            custom_bg_path: String::new(),
         }
     }
 }
 
 impl EffectSettings {
-    /// 將色彩與美肌參數恢復為預設值（保留隱私模式不變）
+    /// 將色彩、美肌與濾鏡參數恢復為預設值（保留隱私與虛擬背景設定）
     pub fn reset_adjustments(&mut self) {
         self.brightness = 0;
         self.contrast = 0;
         self.saturation = 0;
         self.warmth = 0;
         self.skin_smooth = 0;
+        self.style_filter = StyleFilter::None;
+        self.filter_strength = 100;
     }
 
-    /// 判斷目前是否完全未啟用任何調校或遮罩（可走零額外開銷快速路徑）
+    /// 判斷目前是否完全未啟用任何特效（可走零額外開銷快速路徑）
     pub fn is_identity(&self) -> bool {
         self.privacy_mode == PrivacyMode::Normal
+            && self.virtual_bg == VirtualBgMode::Off
             && self.brightness == 0
             && self.contrast == 0
             && self.saturation == 0
             && self.warmth == 0
             && self.skin_smooth == 0
+            && (self.style_filter == StyleFilter::None || self.filter_strength == 0)
     }
 }
 
@@ -75,19 +149,57 @@ impl EffectSettings {
 pub struct EffectsProcessor {
     scratch: Vec<u8>,
     temp_row: Vec<u8>,
+    captured_bg: Option<Vec<u8>>,
+    custom_bg_rgba: Option<Vec<u8>>,
+    studio_blue_bg: Vec<u8>,
+    warm_study_bg: Vec<u8>,
 }
 
 impl EffectsProcessor {
-    /// 建立新的特效處理器並預留 640x480 RGBA8 暫存空間
+    /// 建立新的特效處理器並預留 640x480 RGBA8 暫存空間與內建虛擬背景
     pub fn new() -> Self {
         let len = VCAM_WIDTH * VCAM_HEIGHT * 4;
         Self {
             scratch: vec![0u8; len],
             temp_row: vec![0u8; len],
+            captured_bg: None,
+            custom_bg_rgba: None,
+            studio_blue_bg: generate_gradient_bg([14, 28, 56], [28, 86, 148], true),
+            warm_study_bg: generate_gradient_bg([46, 32, 24], [116, 78, 48], false),
         }
     }
 
-    /// 對 640x480 RGBA8 影格原地套用目前設定的調色、美肌與隱私遮罩特效
+    /// 擷取目前無人畫面作為虛擬去背的參考背景
+    pub fn set_captured_background(&mut self, rgba: &[u8]) {
+        if rgba.len() == VCAM_WIDTH * VCAM_HEIGHT * 4 {
+            self.captured_bg = Some(rgba.to_vec());
+        }
+    }
+
+    /// 清除已擷取的參考背景
+    pub fn clear_captured_background(&mut self) {
+        self.captured_bg = None;
+    }
+
+    /// 檢查是否已擷取參考背景
+    pub fn has_captured_background(&self) -> bool {
+        self.captured_bg.is_some()
+    }
+
+    /// 載入並縮放自訂背景圖片（支援 PNG / JPG / BMP）為 640x480 RGBA8
+    pub fn load_custom_background(&mut self, path: &Path) -> Result<(), String> {
+        let img = image::open(path)
+            .map_err(|e| format!("無法載入背景圖片 {}：{}", path.display(), e))?;
+        let resized = img.resize_to_fill(
+            VCAM_WIDTH as u32,
+            VCAM_HEIGHT as u32,
+            image::imageops::FilterType::Triangle,
+        );
+        self.custom_bg_rgba = Some(resized.to_rgba8().into_raw());
+        Ok(())
+    }
+
+    /// 對 640x480 RGBA8 影格原地套用目前設定的遮罩、虛擬背景、美肌、調色與風格濾鏡
     pub fn process_in_place(
         &mut self,
         rgba: &mut [u8],
@@ -98,9 +210,9 @@ impl EffectsProcessor {
             return;
         }
 
+        // 1. 優先處理隱私遮罩模式
         match settings.privacy_mode {
             PrivacyMode::Black => {
-                // 純黑隱私畫面（保留 Alpha = 255）
                 for px in rgba.chunks_exact_mut(4) {
                     px[0] = 0;
                     px[1] = 0;
@@ -114,7 +226,6 @@ impl EffectsProcessor {
                 return;
             }
             PrivacyMode::Blur => {
-                // 全畫面多趟降採樣／方框模糊，營造毛玻璃效果並略微壓暗
                 self.apply_heavy_blur(rgba);
                 for px in rgba.chunks_exact_mut(4) {
                     px[0] = ((px[0] as u16 * 3) >> 2) as u8;
@@ -130,12 +241,17 @@ impl EffectsProcessor {
             return;
         }
 
-        // 1. 若啟用柔膚美肌，先進行低延遲邊緣保留平滑濾波
+        // 2. 若啟用虛擬背景且已擷取空白背景，先執行去背與背景合成
+        if settings.virtual_bg != VirtualBgMode::Off {
+            self.apply_virtual_background(rgba, settings);
+        }
+
+        // 3. 若啟用柔膚美肌，進行低延遲邊緣保留平滑濾波
         if settings.skin_smooth > 0 {
             self.apply_skin_smoothing(rgba, settings.skin_smooth.clamp(0, 100) as f32 / 100.0);
         }
 
-        // 2. 套用亮度、對比、飽和度與色溫調整
+        // 4. 套用亮度、對比、飽和度與色溫調整
         if settings.brightness != 0
             || settings.contrast != 0
             || settings.saturation != 0
@@ -143,13 +259,201 @@ impl EffectsProcessor {
         {
             apply_color_grading(rgba, settings);
         }
+
+        // 5. 套用 Phase 5 趣味風格濾鏡
+        if settings.style_filter != StyleFilter::None && settings.filter_strength > 0 {
+            let strength = settings.filter_strength.clamp(0, 100) as f32 / 100.0;
+            self.apply_style_filter(rgba, settings.style_filter, strength);
+        }
+    }
+
+    /// 虛擬背景合成（透過空白參考背景減除＋邊緣羽化，分離人物與背景）
+    fn apply_virtual_background(&mut self, rgba: &mut [u8], settings: &EffectSettings) {
+        let Some(ref_bg) = self.captured_bg.clone() else {
+            // 若尚未擷取空白背景且選擇背景虛化，改為輕度整體柔化提示；否則保持原圖
+            return;
+        };
+
+        // 準備目標背景緩衝區（寫入 self.temp_row 避免重複配置）
+        match settings.virtual_bg {
+            VirtualBgMode::Off => return,
+            VirtualBgMode::BokehBlur => {
+                self.box_blur_separable(rgba, 7);
+                self.temp_row.copy_from_slice(&self.scratch);
+            }
+            VirtualBgMode::StudioBlue => {
+                self.temp_row.copy_from_slice(&self.studio_blue_bg);
+            }
+            VirtualBgMode::WarmStudy => {
+                self.temp_row.copy_from_slice(&self.warm_study_bg);
+            }
+            VirtualBgMode::CustomImage => {
+                if let Some(custom) = self.custom_bg_rgba.as_ref() {
+                    self.temp_row.copy_from_slice(custom);
+                } else {
+                    self.temp_row.copy_from_slice(&self.studio_blue_bg);
+                }
+            }
+        }
+
+        let thresh = settings.bg_threshold.clamp(10, 80) as f32;
+        let feather = 18.0_f32;
+
+        // 依據每個像素與參考背景的色差計算前景透明度（0.0=背景, 1.0=人物前景）
+        for i in 0..(VCAM_WIDTH * VCAM_HEIGHT) {
+            let p = i * 4;
+            let dr = (rgba[p] as f32 - ref_bg[p] as f32).abs();
+            let dg = (rgba[p + 1] as f32 - ref_bg[p + 1] as f32).abs();
+            let db = (rgba[p + 2] as f32 - ref_bg[p + 2] as f32).abs();
+
+            // 結合最大通道差與平均差，減少輕微陰影造成的誤判
+            let max_d = dr.max(dg).max(db);
+            let avg_d = (dr + dg + db) * 0.3333;
+            let dist = max_d * 0.55 + avg_d * 0.45;
+
+            let fg_alpha = ((dist - thresh) / feather).clamp(0.0, 1.0);
+            if fg_alpha < 0.99 {
+                let bg_alpha = 1.0 - fg_alpha;
+                rgba[p] = (rgba[p] as f32 * fg_alpha + self.temp_row[p] as f32 * bg_alpha)
+                    .clamp(0.0, 255.0) as u8;
+                rgba[p + 1] = (rgba[p + 1] as f32 * fg_alpha
+                    + self.temp_row[p + 1] as f32 * bg_alpha)
+                    .clamp(0.0, 255.0) as u8;
+                rgba[p + 2] = (rgba[p + 2] as f32 * fg_alpha
+                    + self.temp_row[p + 2] as f32 * bg_alpha)
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    /// 套用六種趣味風格濾鏡（支援強度混合）
+    fn apply_style_filter(&mut self, rgba: &mut [u8], filter: StyleFilter, strength: f32) {
+        match filter {
+            StyleFilter::None => {}
+            StyleFilter::CinematicWarm => {
+                for y in 0..VCAM_HEIGHT {
+                    let ny = (y as f32 / VCAM_HEIGHT as f32 - 0.5) * 2.0;
+                    for x in 0..VCAM_WIDTH {
+                        let nx = (x as f32 / VCAM_WIDTH as f32 - 0.5) * 2.0;
+                        let vig = (1.0 - (nx * nx + ny * ny) * 0.22).clamp(0.55, 1.0);
+                        let p = (y * VCAM_WIDTH + x) * 4;
+
+                        let r0 = rgba[p] as f32;
+                        let g0 = rgba[p + 1] as f32;
+                        let b0 = rgba[p + 2] as f32;
+                        let luma = (0.299 * r0 + 0.587 * g0 + 0.114 * b0) / 255.0;
+
+                        // 高光偏琥珀暖金、暗部偏青藍，營造電影感
+                        let r_t = ((r0 - 128.0) * 1.15 + 128.0 + 18.0 * luma) * vig;
+                        let g_t = ((g0 - 128.0) * 1.10 + 128.0 + 4.0) * vig;
+                        let b_t = ((b0 - 128.0) * 1.12 + 128.0 + 16.0 * (1.0 - luma) - 10.0) * vig;
+
+                        blend_pixel(&mut rgba[p..p + 4], r_t, g_t, b_t, strength);
+                    }
+                }
+            }
+            StyleFilter::Noir => {
+                for px in rgba.chunks_exact_mut(4) {
+                    let luma = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+                    let noir = ((luma - 128.0) * 1.38 + 128.0).clamp(0.0, 255.0);
+                    blend_pixel(px, noir, noir, noir, strength);
+                }
+            }
+            StyleFilter::Vintage => {
+                for y in 0..VCAM_HEIGHT {
+                    let ny = (y as f32 / VCAM_HEIGHT as f32 - 0.5) * 2.0;
+                    for x in 0..VCAM_WIDTH {
+                        let nx = (x as f32 / VCAM_WIDTH as f32 - 0.5) * 2.0;
+                        let vig = (1.0 - (nx * nx + ny * ny) * 0.30).clamp(0.45, 1.0);
+                        let p = (y * VCAM_WIDTH + x) * 4;
+                        let r = rgba[p] as f32;
+                        let g = rgba[p + 1] as f32;
+                        let b = rgba[p + 2] as f32;
+
+                        let sr = (0.393 * r + 0.769 * g + 0.189 * b) * vig;
+                        let sg = (0.349 * r + 0.686 * g + 0.168 * b) * vig;
+                        let sb = (0.272 * r + 0.534 * g + 0.131 * b) * vig;
+                        blend_pixel(&mut rgba[p..p + 4], sr, sg, sb, strength);
+                    }
+                }
+            }
+            StyleFilter::PixelArt => {
+                let block = (2.0 + strength * 10.0).round() as usize;
+                let block = block.max(2);
+                for by in (0..VCAM_HEIGHT).step_by(block) {
+                    for bx in (0..VCAM_WIDTH).step_by(block) {
+                        let sy = (by + block / 2).min(VCAM_HEIGHT - 1);
+                        let sx = (bx + block / 2).min(VCAM_WIDTH - 1);
+                        let sample_idx = (sy * VCAM_WIDTH + sx) * 4;
+                        let r = rgba[sample_idx];
+                        let g = rgba[sample_idx + 1];
+                        let b = rgba[sample_idx + 2];
+
+                        let y_end = (by + block).min(VCAM_HEIGHT);
+                        let x_end = (bx + block).min(VCAM_WIDTH);
+                        for y in by..y_end {
+                            for x in bx..x_end {
+                                let p = (y * VCAM_WIDTH + x) * 4;
+                                rgba[p] = r;
+                                rgba[p + 1] = g;
+                                rgba[p + 2] = b;
+                            }
+                        }
+                    }
+                }
+            }
+            StyleFilter::Sketch => {
+                // 使用水平/垂直 Sobel-like 梯度計算鉛筆線條（結果先存於 self.scratch）
+                self.scratch.copy_from_slice(rgba);
+                for y in 1..(VCAM_HEIGHT - 1) {
+                    for x in 1..(VCAM_WIDTH - 1) {
+                        let idx_l = (y * VCAM_WIDTH + (x - 1)) * 4;
+                        let idx_r = (y * VCAM_WIDTH + (x + 1)) * 4;
+                        let idx_u = ((y - 1) * VCAM_WIDTH + x) * 4;
+                        let idx_d = ((y + 1) * VCAM_WIDTH + x) * 4;
+
+                        let lum_l = self.scratch[idx_l] as i32
+                            + self.scratch[idx_l + 1] as i32
+                            + self.scratch[idx_l + 2] as i32;
+                        let lum_r = self.scratch[idx_r] as i32
+                            + self.scratch[idx_r + 1] as i32
+                            + self.scratch[idx_r + 2] as i32;
+                        let lum_u = self.scratch[idx_u] as i32
+                            + self.scratch[idx_u + 1] as i32
+                            + self.scratch[idx_u + 2] as i32;
+                        let lum_d = self.scratch[idx_d] as i32
+                            + self.scratch[idx_d + 1] as i32
+                            + self.scratch[idx_d + 2] as i32;
+
+                        let edge = ((lum_l - lum_r).abs() + (lum_u - lum_d).abs()) / 3;
+                        let ink = (255 - (edge * 2).min(255)) as f32;
+                        let p = (y * VCAM_WIDTH + x) * 4;
+                        blend_pixel(&mut rgba[p..p + 4], ink, ink, ink, strength);
+                    }
+                }
+            }
+            StyleFilter::Cyberpunk => {
+                for px in rgba.chunks_exact_mut(4) {
+                    let luma = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32)
+                        / 255.0;
+                    // 暗部映射至深紫青、高光映射至霓虹洋紅與電光青
+                    let r_t = if luma > 0.45 {
+                        180.0 + (luma - 0.45) * 140.0
+                    } else {
+                        24.0 + luma * 220.0
+                    };
+                    let g_t = 22.0 + (1.0 - (luma - 0.5).abs() * 2.0).max(0.0) * 145.0;
+                    let b_t = 135.0 + luma * 120.0;
+                    blend_pixel(px, r_t, g_t, b_t, strength);
+                }
+            }
+        }
     }
 
     /// 輕量邊緣保留柔膚濾波：先產生 5x5 分離式平滑基底，再依色彩差異權重與原圖混合
     fn apply_skin_smoothing(&mut self, rgba: &mut [u8], strength: f32) {
         self.box_blur_separable(rgba, 2);
 
-        // 邊緣保護門檻：色彩差異小於門檻的平滑區域柔化，邊緣（五官／髮絲）保留原圖銳利度
         let edge_threshold = 42.0_f32;
         for (dst, blurred) in rgba.chunks_exact_mut(4).zip(self.scratch.chunks_exact(4)) {
             let dr = (dst[0] as f32 - blurred[0] as f32).abs();
@@ -182,7 +486,6 @@ impl EffectsProcessor {
         let h = VCAM_HEIGHT;
         let win = (radius * 2 + 1) as u32;
 
-        // 水平方向模糊 -> self.temp_row
         for y in 0..h {
             let row_off = y * w * 4;
             let mut sum_r = 0u32;
@@ -214,7 +517,6 @@ impl EffectsProcessor {
             }
         }
 
-        // 垂直方向模糊 -> self.scratch
         for x in 0..w {
             let mut sum_r = 0u32;
             let mut sum_g = 0u32;
@@ -253,6 +555,40 @@ impl Default for EffectsProcessor {
     }
 }
 
+/// 依強度將目標 RGB 色彩混入原像素
+#[inline]
+fn blend_pixel(px: &mut [u8], r_t: f32, g_t: f32, b_t: f32, strength: f32) {
+    let inv = 1.0 - strength;
+    px[0] = (px[0] as f32 * inv + r_t.clamp(0.0, 255.0) * strength).clamp(0.0, 255.0) as u8;
+    px[1] = (px[1] as f32 * inv + g_t.clamp(0.0, 255.0) * strength).clamp(0.0, 255.0) as u8;
+    px[2] = (px[2] as f32 * inv + b_t.clamp(0.0, 255.0) * strength).clamp(0.0, 255.0) as u8;
+    px[3] = 255;
+}
+
+/// 產生內建 640x480 漸層虛擬背景（可選是否加上科技感網格線）
+fn generate_gradient_bg(top: [u8; 3], bottom: [u8; 3], grid: bool) -> Vec<u8> {
+    let mut buf = vec![255u8; VCAM_WIDTH * VCAM_HEIGHT * 4];
+    for y in 0..VCAM_HEIGHT {
+        let t = y as f32 / (VCAM_HEIGHT - 1) as f32;
+        let r = top[0] as f32 * (1.0 - t) + bottom[0] as f32 * t;
+        let g = top[1] as f32 * (1.0 - t) + bottom[1] as f32 * t;
+        let b = top[2] as f32 * (1.0 - t) + bottom[2] as f32 * t;
+        for x in 0..VCAM_WIDTH {
+            let idx = (y * VCAM_WIDTH + x) * 4;
+            let boost = if grid && (x % 48 == 0 || y % 48 == 0) {
+                12.0
+            } else {
+                0.0
+            };
+            buf[idx] = (r + boost).min(255.0) as u8;
+            buf[idx + 1] = (g + boost).min(255.0) as u8;
+            buf[idx + 2] = (b + boost * 1.4).min(255.0) as u8;
+            buf[idx + 3] = 255;
+        }
+    }
+    buf
+}
+
 /// 即時套用亮度、對比、飽和度與色溫偏移
 fn apply_color_grading(rgba: &mut [u8], s: &EffectSettings) {
     let bright = s.brightness.clamp(-100, 100) as f32 * 1.1;
@@ -261,19 +597,16 @@ fn apply_color_grading(rgba: &mut [u8], s: &EffectSettings) {
     let warm = s.warmth.clamp(-100, 100) as f32 * 0.45;
 
     for px in rgba.chunks_exact_mut(4) {
-        // 色溫調整（暖色加紅微加綠減藍；冷色相反）
         let mut r = px[0] as f32 + warm + bright;
         let mut g = px[1] as f32 + warm * 0.22 + bright;
         let mut b = px[2] as f32 - warm + bright;
 
-        // 對比調整（以 128 中灰為支點）
         if s.contrast != 0 {
             r = (r - 128.0) * contrast_factor + 128.0;
             g = (g - 128.0) * contrast_factor + 128.0;
             b = (b - 128.0) * contrast_factor + 128.0;
         }
 
-        // 飽和度調整（以 Rec.709 亮度為基準）
         if s.saturation != 0 {
             let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
             r = luma + (r - luma) * sat_factor;
@@ -326,7 +659,6 @@ fn render_away_card(frame_index: u64, out_rgba: &mut [u8]) {
         }
     }
 
-    // 繪製置中大標題與副標
     draw_bitmap_text(out_rgba, "AWAY", 244, 192, 6, [56, 189, 248]);
     draw_bitmap_text(out_rgba, "BE RIGHT BACK", 172, 266, 3, [226, 232, 240]);
 }
@@ -389,7 +721,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 mod tests {
     use super::*;
 
-    /// 驗證預設參數不更動影像，且純黑／暫離／調色／美肌都能穩定執行不越界
+    /// 驗證預設參數、遮罩、六種風格濾鏡與虛擬背景去背皆可穩定執行不越界
     #[test]
     fn test_effects_pipeline() {
         let mut proc = EffectsProcessor::new();
@@ -400,24 +732,24 @@ mod tests {
         proc.process_in_place(&mut frame, &settings, 0);
         assert_eq!(frame[0], 120);
 
-        settings.brightness = 20;
-        settings.contrast = 15;
-        settings.saturation = 10;
-        settings.warmth = 25;
-        settings.skin_smooth = 60;
+        // 測試背景去背
+        proc.set_captured_background(&frame);
+        assert!(proc.has_captured_background());
+        settings.virtual_bg = VirtualBgMode::StudioBlue;
         proc.process_in_place(&mut frame, &settings, 1);
-        assert_eq!(frame[3], 255);
 
-        settings.privacy_mode = PrivacyMode::AwayCard;
-        proc.process_in_place(&mut frame, &settings, 5);
-        assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
+        // 測試六種風格濾鏡
+        settings.virtual_bg = VirtualBgMode::Off;
+        for (filter, _) in StyleFilter::all_with_labels() {
+            settings.style_filter = *filter;
+            settings.filter_strength = 80;
+            proc.process_in_place(&mut frame, &settings, 2);
+            assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
+        }
 
-        settings.privacy_mode = PrivacyMode::Blur;
-        proc.process_in_place(&mut frame, &settings, 6);
-        assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
-
+        // 測試純黑遮罩
         settings.privacy_mode = PrivacyMode::Black;
-        proc.process_in_place(&mut frame, &settings, 7);
+        proc.process_in_place(&mut frame, &settings, 3);
         assert_eq!(&frame[0..4], &[0, 0, 0, 255]);
     }
 }

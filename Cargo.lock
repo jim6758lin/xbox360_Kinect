@@ -1499,6 +1499,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1627,6 +1629,7 @@ name = "kinect_tilt"
 version = "0.3.0"
 dependencies = [
  "eframe",
+ "image",
  "kinect_vcam_ipc",
  "serde",
  "serde_json",
