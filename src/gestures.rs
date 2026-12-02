@@ -380,7 +380,7 @@ impl GestureRecognizer {
             self.hands_on_head_since = None;
         }
 
-        // 5. 右手舉起呈約 90 度（小臂與大臂夾角約 60°~120°）：召喚發光長劍
+        // 5. 右手舉起呈約 90 度（小臂與大臂夾角約 60°~120°）且左手不可舉起，停留 2 秒：召喚發光長劍
         let ux = skel.shoulder_right.x - skel.elbow_right.x;
         let uy = skel.shoulder_right.y - skel.elbow_right.y;
         let uz = skel.shoulder_right.z - skel.elbow_right.z;
@@ -390,12 +390,14 @@ impl GestureRecognizer {
         let u_len = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-4);
         let f_len = (fx * fx + fy * fy + fz * fz).sqrt().max(1e-4);
         let cos_elbow = ((ux * fx + uy * fy + uz * fz) / (u_len * f_len)).clamp(-1.0, 1.0);
-        let arm_90 = skel.hand_right.y > skel.elbow_right.y + 0.08
+        let left_hand_down = skel.hand_left.y < skel.shoulder_center.y;
+        let arm_90 = left_hand_down
+            && skel.hand_right.y > skel.elbow_right.y + 0.08
             && skel.elbow_right.y >= skel.shoulder_right.y - 0.14
             && cos_elbow.abs() <= 0.50;
         if arm_90 {
             let since = self.right_arm_90_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(250)
+            if now.duration_since(*since) >= Duration::from_millis(2000)
                 && now.duration_since(self.last_right_arm_90_at) >= Duration::from_millis(5200)
             {
                 self.last_right_arm_90_at = now;
@@ -408,13 +410,14 @@ impl GestureRecognizer {
             self.right_arm_90_since = None;
         }
 
-        // 6. 右手額頭敬禮偵測：右手接近頭部、左手自然放下，停留 0.30 秒
-        let salute = dist_rh < 0.28
+        // 6. 右手摸額頭敬禮偵測：右手接近頭部、小臂與大臂夾角小於 45°（cos > 0.7071）、左手不可舉起，停留 2 秒
+        let salute = left_hand_down
+            && dist_rh < 0.28
             && skel.hand_right.y >= skel.head.y - 0.10
-            && skel.hand_left.y < skel.shoulder_center.y;
+            && cos_elbow > 0.7071;
         if salute {
             let since = self.salute_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(300)
+            if now.duration_since(*since) >= Duration::from_millis(2000)
                 && now.duration_since(self.last_salute_at) >= Duration::from_millis(3500)
             {
                 self.last_salute_at = now;
