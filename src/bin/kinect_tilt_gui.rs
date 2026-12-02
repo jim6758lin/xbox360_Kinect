@@ -1089,7 +1089,7 @@ struct KinectTiltApp {
     tray_controller: Option<TrayController>,
     tray_rx: Receiver<TrayAction>,
     window_visible: bool,
-    force_exit: bool,
+    force_exit: Arc<AtomicBool>,
     config: AppConfig,
     active_tab: ControlTab,
     preview_texture: Option<egui::TextureHandle>,
@@ -1130,8 +1130,13 @@ impl KinectTiltApp {
             tray_tx.clone(),
         );
 
-        let tray_controller =
-            TrayController::start(ctx, tray_tx, config.global_hotkeys_enabled);
+        let force_exit = Arc::new(AtomicBool::new(false));
+        let tray_controller = TrayController::start(
+            ctx,
+            tray_tx,
+            config.global_hotkeys_enabled,
+            Arc::clone(&force_exit),
+        );
 
         Self {
             shared,
@@ -1141,7 +1146,7 @@ impl KinectTiltApp {
             tray_controller: Some(tray_controller),
             tray_rx,
             window_visible: true,
-            force_exit: false,
+            force_exit,
             config,
             active_tab: ControlTab::Camera,
             preview_texture: None,
@@ -1240,7 +1245,8 @@ impl KinectTiltApp {
                     }
                 }
                 TrayAction::ExitApp => {
-                    self.force_exit = true;
+                    self.force_exit.store(true, Ordering::SeqCst);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -2859,7 +2865,7 @@ impl eframe::App for KinectTiltApp {
         let is_kinect = selected_source.as_ref().is_some_and(|s| s.is_kinect());
 
         // 攔截視窗關閉按鈕：若設定為縮小至系統匣，取消關閉並隱藏視窗（除非從系統匣點「完全結束」）
-        if !self.force_exit
+        if !self.force_exit.load(Ordering::SeqCst)
             && self.config.minimize_to_tray_on_close
             && ctx.input(|i| i.viewport().close_requested())
         {

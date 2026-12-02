@@ -78,13 +78,14 @@ impl TrayController {
         ctx: egui::Context,
         action_tx: Sender<TrayAction>,
         initial_hotkeys_enabled: bool,
+        force_exit: Arc<AtomicBool>,
     ) -> Self {
         let hotkeys_enabled = Arc::new(AtomicBool::new(initial_hotkeys_enabled));
         let hk_flag = Arc::clone(&hotkeys_enabled);
 
         let (hwnd_tx, hwnd_rx) = std::sync::mpsc::channel::<usize>();
         let handle = thread::spawn(move || {
-            run_tray_message_loop(ctx, action_tx, hk_flag, hwnd_tx);
+            run_tray_message_loop(ctx, action_tx, hk_flag, force_exit, hwnd_tx);
         });
 
         let hwnd_raw = hwnd_rx.recv().unwrap_or(0);
@@ -121,6 +122,7 @@ struct TrayWindowContext {
     ctx: egui::Context,
     action_tx: Sender<TrayAction>,
     hotkeys_enabled: Arc<AtomicBool>,
+    force_exit: Arc<AtomicBool>,
 }
 
 /// 將 Rust 字串轉為結尾含 0 的 UTF-16 緩衝區
@@ -281,6 +283,7 @@ fn run_tray_message_loop(
     ctx: egui::Context,
     action_tx: Sender<TrayAction>,
     hotkeys_enabled: Arc<AtomicBool>,
+    force_exit: Arc<AtomicBool>,
     hwnd_tx: Sender<usize>,
 ) {
     let class_name = to_wide_null("Kinect360StudioTrayWndClass");
@@ -300,6 +303,7 @@ fn run_tray_message_loop(
         ctx: ctx.clone(),
         action_tx,
         hotkeys_enabled,
+        force_exit,
     });
     let ctx_ptr = Box::into_raw(wnd_ctx);
 
@@ -430,8 +434,25 @@ unsafe extern "system" fn tray_wnd_proc(
                     _ => None,
                 };
                 if let Some(act) = action {
-                    let _ = ctx.action_tx.send(act);
-                    ctx.ctx.request_repaint();
+                    if act == TrayAction::ExitApp {
+                        ctx.force_exit.store(true, Ordering::SeqCst);
+                        let _ = ctx.action_tx.send(TrayAction::ExitApp);
+                        // 視窗若處於縮小隱藏狀態，須先恢復可見再送出 Close 才會觸發 winit 關閉流程
+                        ctx.ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx.ctx.request_repaint();
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        // 安全保底：若背景裝置阻塞導致 900ms 內未退出，強制結束行程
+                        thread::spawn(|| {
+                            thread::sleep(std::time::Duration::from_millis(900));
+                            std::process::exit(0);
+                        });
+                    } else {
+                        let _ = ctx.action_tx.send(act);
+                        ctx.ctx.request_repaint();
+                    }
                 }
             }
             LRESULT(0)
