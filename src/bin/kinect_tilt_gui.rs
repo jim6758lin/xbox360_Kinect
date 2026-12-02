@@ -2255,7 +2255,7 @@ impl KinectTiltApp {
                         }
                     } else if ui
                         .add(
-                            egui::Slider::new(&mut self.config.effects.bg_threshold, 10..=80)
+                            egui::Slider::new(&mut self.config.effects.bg_threshold, 0..=100)
                                 .text("去背邊緣緊緻度"),
                         )
                         .changed()

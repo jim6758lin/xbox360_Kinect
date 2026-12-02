@@ -96,7 +96,7 @@ pub struct EffectSettings {
     pub filter_strength: i32,
     /// 虛擬背景模式
     pub virtual_bg: VirtualBgMode,
-    /// 虛擬去背靈敏度（10 ~ 80，數值越小越嚴格）
+    /// 虛擬去背靈敏度／邊緣緊緻度（0 ~ 100，數值越大邊緣裁切越緊緻）
     pub bg_threshold: i32,
     /// 自訂背景圖片檔案路徑
     pub custom_bg_path: String,
@@ -361,8 +361,8 @@ impl EffectsProcessor {
             }
 
             // 2. 垂直方向 7 像素平均模糊＋邊緣帶色度引導聯合雙邊濾波 (Joint Bilateral)＋去光暈混合
-            let cutoff = 0.06 + ((settings.bg_threshold.clamp(10, 80) - 10) as f32 / 70.0) * 0.24;
-            let span = (0.92 - cutoff).max(0.25);
+            let cutoff = 0.02 + (settings.bg_threshold.clamp(0, 100) as f32 / 100.0) * 0.38;
+            let span = (0.94 - cutoff).max(0.25);
 
             for y in 0..h {
                 let y0 = y.saturating_sub(R);
@@ -422,7 +422,7 @@ impl EffectsProcessor {
         }
 
         let ref_bg = self.captured_bg.as_ref().unwrap();
-        let thresh = settings.bg_threshold.clamp(10, 80) as f32;
+        let thresh = settings.bg_threshold.clamp(0, 100) as f32;
         let feather = 18.0_f32;
 
         // 依據每個像素與參考背景的色差計算前景透明度（0.0=背景, 1.0=人物前景）
