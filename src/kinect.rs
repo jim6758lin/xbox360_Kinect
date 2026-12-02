@@ -19,6 +19,15 @@ pub const COLOR_WIDTH: usize = 640;
 /// 彩色預覽畫面高度（像素）
 pub const COLOR_HEIGHT: usize = 480;
 
+/// 深度＋玩家索引串流寬度（像素）
+pub const DEPTH_WIDTH: usize = 320;
+
+/// 深度＋玩家索引串流高度（像素）
+pub const DEPTH_HEIGHT: usize = 240;
+
+/// 深度串流像素總數（320x240 = 76,800）
+const DEPTH_PIXEL_COUNT: usize = DEPTH_WIDTH * DEPTH_HEIGHT;
+
 // ============================================================================
 // Microsoft Kinect SDK v1.8 常見 HRESULT 狀態與錯誤碼定義（取自 NuiApi.h）
 // ============================================================================
@@ -36,17 +45,44 @@ pub const E_NUI_NOTREADY: i32 = 0x8301_0015u32 as i32;
 pub const E_NUI_NOTPOWERED: i32 = 0x8301_027Fu32 as i32;
 pub const E_NUI_BADINDEX: i32 = 0x8301_0585u32 as i32;
 
+/// 初始化旗標：使用深度與玩家索引遮罩
+pub const NUI_INITIALIZE_FLAG_USES_DEPTH_AND_PLAYER_INDEX: u32 = 0x0000_0001;
+
 /// 初始化旗標：使用色彩影像（供即時預覽串流使用）
 pub const NUI_INITIALIZE_FLAG_USES_COLOR: u32 = 0x0000_0002;
+
+/// 初始化旗標：使用骨架追蹤（供自動追焦仰角使用）
+pub const NUI_INITIALIZE_FLAG_USES_SKELETON: u32 = 0x0000_0008;
+
+/// 初始化旗標：使用純深度（備援）
+pub const NUI_INITIALIZE_FLAG_USES_DEPTH: u32 = 0x0000_0020;
 
 /// 初始化旗標：使用音訊陣列（僅操作馬達時使用，不開啟彩色串流）
 pub const NUI_INITIALIZE_FLAG_USES_AUDIO: u32 = 0x1000_0000;
 
+/// 影像串流類型：深度與玩家索引（USHORT：低 3 位為 PlayerIndex，高 13 位為深度 mm）
+const NUI_IMAGE_TYPE_DEPTH_AND_PLAYER_INDEX: i32 = 0;
+
 /// 影像串流類型：32-bit RGB32（實際記憶體為 BGRX 排列）
 const NUI_IMAGE_TYPE_COLOR: i32 = 1;
 
+/// 影像解析度：320x240
+const NUI_IMAGE_RESOLUTION_320X240: i32 = 1;
+
 /// 影像解析度：640x480
 const NUI_IMAGE_RESOLUTION_640X480: i32 = 2;
+
+/// 骨架追蹤旗標：啟用坐姿追蹤（僅追蹤上半身與頭部，適合視訊會議）
+const NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT: u32 = 0x0000_0004;
+
+/// 骨架關節點數量
+const NUI_SKELETON_POSITION_COUNT: usize = 20;
+
+/// 頭部關節點索引（`NUI_SKELETON_POSITION_HEAD`）
+const NUI_SKELETON_POSITION_HEAD: usize = 3;
+
+/// 單幀最多追蹤骨架插槽數
+const NUI_SKELETON_COUNT: usize = 6;
 
 // Windows API 動態函式庫載入介面（由系統 kernel32.lib 直接連結）
 #[link(name = "kernel32")]
@@ -56,7 +92,7 @@ unsafe extern "system" {
     fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
 }
 
-/// 對應 `NuiSensor.h` 中的 `Vector4` 結構，用於承接加速度計三軸讀數
+/// 對應 `NuiSensor.h` 中的 `Vector4` 結構，用於承接加速度計與骨架關節座標
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Vector4 {
@@ -64,6 +100,37 @@ pub struct Vector4 {
     pub y: f32,
     pub z: f32,
     pub w: f32,
+}
+
+/// 對應 `NuiSkeleton.h` 中的 `NUI_SKELETON_DATA` 結構
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NuiSkeletonData {
+    e_tracking_state: i32,
+    dw_tracking_id: u32,
+    dw_enrollment_index: u32,
+    dw_user_index: u32,
+    position: Vector4,
+    skeleton_positions: [Vector4; NUI_SKELETON_POSITION_COUNT],
+    e_skeleton_position_tracking_state: [i32; NUI_SKELETON_POSITION_COUNT],
+    dw_quality_flags: u32,
+}
+
+/// 對應 `NuiSkeleton.h` 中的 `NUI_SKELETON_FRAME` 結構（16-byte 對齊）
+#[repr(C, align(16))]
+struct NuiSkeletonFrame {
+    li_time_stamp: i64,
+    dw_frame_number: u32,
+    dw_flags: u32,
+    v_floor_clip_plane: Vector4,
+    v_normal_to_gravity: Vector4,
+    skeleton_data: [NuiSkeletonData; NUI_SKELETON_COUNT],
+}
+
+impl Default for NuiSkeletonFrame {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 /// 對應 `NuiSensor.h` 中的 `NUI_IMAGE_VIEW_AREA` 結構
@@ -182,17 +249,27 @@ struct INuiSensorVtbl {
         unsafe extern "system" fn(*mut INuiSensor, *mut c_void, *mut NuiImageFrame) -> i32,
     nui_image_get_color_pixel_coordinates_from_depth_pixel: *const c_void,
     nui_image_get_color_pixel_coordinates_from_depth_pixel_at_resolution: *const c_void,
-    nui_image_get_color_pixel_coordinate_frame_from_depth_pixel_frame_at_resolution: *const c_void,
+    nui_image_get_color_pixel_coordinate_frame_from_depth_pixel_frame_at_resolution:
+        unsafe extern "system" fn(
+            *mut INuiSensor,
+            i32,
+            i32,
+            u32,
+            *mut u16,
+            u32,
+            *mut i32,
+        ) -> i32,
 
     // 14..15: 攝影機俯仰角馬達控制
     nui_camera_elevation_set_angle: unsafe extern "system" fn(*mut INuiSensor, i32) -> i32,
     nui_camera_elevation_get_angle: unsafe extern "system" fn(*mut INuiSensor, *mut i32) -> i32,
 
-    // 16..21: 骨架追蹤與音訊來源（保留佔位）
-    nui_skeleton_tracking_enable: *const c_void,
-    nui_skeleton_tracking_disable: *const c_void,
+    // 16..21: 骨架追蹤與音訊來源
+    nui_skeleton_tracking_enable: unsafe extern "system" fn(*mut INuiSensor, *mut c_void, u32) -> i32,
+    nui_skeleton_tracking_disable: unsafe extern "system" fn(*mut INuiSensor) -> i32,
     nui_skeleton_set_tracked_skeletons: *const c_void,
-    nui_skeleton_get_next_frame: *const c_void,
+    nui_skeleton_get_next_frame:
+        unsafe extern "system" fn(*mut INuiSensor, u32, *mut NuiSkeletonFrame) -> i32,
     nui_transform_smooth: *const c_void,
     nui_get_audio_source: *const c_void,
 
@@ -318,6 +395,10 @@ impl KinectRuntime {
             ptr: sensor_ptr,
             init_flags_used: None,
             color_stream_handle: ptr::null_mut(),
+            depth_stream_handle: ptr::null_mut(),
+            skeleton_enabled: false,
+            depth_scratch: Vec::new(),
+            color_coords_scratch: Vec::new(),
         })
     }
 }
@@ -339,6 +420,10 @@ pub struct KinectSensor<'a> {
     ptr: *mut INuiSensor,
     init_flags_used: Option<u32>,
     color_stream_handle: *mut c_void,
+    depth_stream_handle: *mut c_void,
+    skeleton_enabled: bool,
+    depth_scratch: Vec<u16>,
+    color_coords_scratch: Vec<i32>,
 }
 
 impl<'a> KinectSensor<'a> {
@@ -376,14 +461,18 @@ impl<'a> KinectSensor<'a> {
         Ok(())
     }
 
-    /// 開啟 640x480 彩色影像串流（會以 `NUI_INITIALIZE_FLAG_USES_COLOR` 初始化感測器）
+    /// 開啟 640x480 彩色影像串流，並同步嘗試啟用 320x240 深度＋玩家索引與坐姿骨架追蹤
     pub fn open_color_stream(&mut self) -> Result<(), (i32, String)> {
-        // 若尚未以 COLOR 旗標初始化，先進行初始化
-        if self.init_flags_used != Some(NUI_INITIALIZE_FLAG_USES_COLOR) {
+        let full_flags = NUI_INITIALIZE_FLAG_USES_COLOR
+            | NUI_INITIALIZE_FLAG_USES_DEPTH_AND_PLAYER_INDEX
+            | NUI_INITIALIZE_FLAG_USES_SKELETON;
+
+        // 優先嘗試同時啟用彩色 + 深度玩家遮罩 + 骨架；若環境不支援則退回純彩色模式
+        if self.init_flags_used.is_none() && self.try_initialize(full_flags).is_err() {
             self.try_initialize(NUI_INITIALIZE_FLAG_USES_COLOR)?;
         }
 
-        // 開啟 640x480 RGB32 影像串流，緩衝區上限設為 2 幀
+        // 1. 開啟 640x480 RGB32 彩色影像串流
         let mut handle: *mut c_void = ptr::null_mut();
         let hr = unsafe {
             (self.vtbl().nui_image_stream_open)(
@@ -402,9 +491,208 @@ impl<'a> KinectSensor<'a> {
                 format!("開啟 640x480 彩色影像串流失敗：{}", describe_hresult(hr)),
             ));
         }
-
         self.color_stream_handle = handle;
+
+        // 2. 若已初始化深度旗標，開啟 320x240 深度＋玩家索引串流
+        if self
+            .init_flags_used
+            .is_some_and(|f| (f & NUI_INITIALIZE_FLAG_USES_DEPTH_AND_PLAYER_INDEX) != 0)
+        {
+            let mut d_handle: *mut c_void = ptr::null_mut();
+            let d_hr = unsafe {
+                (self.vtbl().nui_image_stream_open)(
+                    self.ptr,
+                    NUI_IMAGE_TYPE_DEPTH_AND_PLAYER_INDEX,
+                    NUI_IMAGE_RESOLUTION_320X240,
+                    0,
+                    2,
+                    ptr::null_mut(),
+                    &mut d_handle,
+                )
+            };
+            if d_hr >= 0 && !d_handle.is_null() {
+                self.depth_stream_handle = d_handle;
+                self.depth_scratch.resize(DEPTH_PIXEL_COUNT, 0);
+                self.color_coords_scratch.resize(DEPTH_PIXEL_COUNT * 2, 0);
+            }
+        }
+
+        // 3. 若已初始化骨架旗標，啟用坐姿骨架追蹤（適合電腦桌前視訊）
+        if self
+            .init_flags_used
+            .is_some_and(|f| (f & NUI_INITIALIZE_FLAG_USES_SKELETON) != 0)
+        {
+            let s_hr = unsafe {
+                (self.vtbl().nui_skeleton_tracking_enable)(
+                    self.ptr,
+                    ptr::null_mut(),
+                    NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT,
+                )
+            };
+            self.skeleton_enabled = s_hr >= 0;
+        }
+
         Ok(())
+    }
+
+    /// 讀取最新 320x240 深度＋玩家遮罩，並對齊映射至 640x480 彩色前景遮罩（0=背景, 255=前景）
+    pub fn read_depth_foreground_mask(
+        &mut self,
+        max_depth_mm: u16,
+        mirror_horizontal: bool,
+        out_mask: &mut Vec<u8>,
+    ) -> bool {
+        if self.depth_stream_handle.is_null() {
+            return false;
+        }
+
+        let mut frame = NuiImageFrame::default();
+        let hr = unsafe {
+            (self.vtbl().nui_image_stream_get_next_frame)(
+                self.ptr,
+                self.depth_stream_handle,
+                0,
+                &mut frame,
+            )
+        };
+        if hr < 0 {
+            return false;
+        }
+
+        let copied = self.copy_depth_buffer(&frame);
+        unsafe {
+            (self.vtbl().nui_image_stream_release_frame)(
+                self.ptr,
+                self.depth_stream_handle,
+                &mut frame,
+            );
+        }
+        if !copied {
+            return false;
+        }
+
+        // 呼叫官方座標對齊 API，將 320x240 深度像素逐一映射至 640x480 彩色座標
+        let map_hr = unsafe {
+            (self.vtbl()
+                .nui_image_get_color_pixel_coordinate_frame_from_depth_pixel_frame_at_resolution)(
+                self.ptr,
+                NUI_IMAGE_RESOLUTION_640X480,
+                NUI_IMAGE_RESOLUTION_320X240,
+                DEPTH_PIXEL_COUNT as u32,
+                self.depth_scratch.as_mut_ptr(),
+                (DEPTH_PIXEL_COUNT * 2) as u32,
+                self.color_coords_scratch.as_mut_ptr(),
+            )
+        };
+        if map_hr < 0 {
+            return false;
+        }
+
+        out_mask.fill(0);
+        if out_mask.len() != COLOR_WIDTH * COLOR_HEIGHT {
+            out_mask.resize(COLOR_WIDTH * COLOR_HEIGHT, 0);
+        }
+
+        // 將符合「玩家骨架遮罩」或「指定前景距離」的點擴散 3x3 填滿 640x480 遮罩
+        for i in 0..DEPTH_PIXEL_COUNT {
+            let packed = self.depth_scratch[i];
+            let player_idx = packed & 0x0007;
+            let depth_mm = packed >> 3;
+
+            let is_fg = player_idx > 0 || (depth_mm >= 400 && depth_mm <= max_depth_mm);
+            if !is_fg {
+                continue;
+            }
+
+            let raw_cx = self.color_coords_scratch[i * 2];
+            let cy = self.color_coords_scratch[i * 2 + 1];
+            if raw_cx < 0 || raw_cx >= COLOR_WIDTH as i32 || cy < 0 || cy >= COLOR_HEIGHT as i32 {
+                continue;
+            }
+            let cx = if mirror_horizontal {
+                (COLOR_WIDTH as i32 - 1) - raw_cx
+            } else {
+                raw_cx
+            };
+
+            let y0 = (cy - 1).max(0) as usize;
+            let y1 = (cy + 1).min(COLOR_HEIGHT as i32 - 1) as usize;
+            let x0 = (cx - 1).max(0) as usize;
+            let x1 = (cx + 1).min(COLOR_WIDTH as i32 - 1) as usize;
+
+            for yy in y0..=y1 {
+                let row = yy * COLOR_WIDTH;
+                for xx in x0..=x1 {
+                    out_mask[row + xx] = 255;
+                }
+            }
+        }
+        true
+    }
+
+    /// 鎖定並複製 320x240 深度緩衝區至 `self.depth_scratch`
+    fn copy_depth_buffer(&mut self, frame: &NuiImageFrame) -> bool {
+        let texture = frame.p_frame_texture;
+        if texture.is_null() {
+            return false;
+        }
+        let mut locked = NuiLockedRect::default();
+        let tex_vtbl = unsafe { &*(*texture).lp_vtbl };
+        if unsafe { (tex_vtbl.lock_rect)(texture, 0, &mut locked, ptr::null_mut(), 0) } < 0 {
+            return false;
+        }
+
+        let expected_bytes = DEPTH_PIXEL_COUNT * 2;
+        let ok = if !locked.p_bits.is_null() && (locked.size as usize) >= expected_bytes {
+            let src = unsafe {
+                std::slice::from_raw_parts(locked.p_bits as *const u16, DEPTH_PIXEL_COUNT)
+            };
+            self.depth_scratch.resize(DEPTH_PIXEL_COUNT, 0);
+            self.depth_scratch.copy_from_slice(src);
+            true
+        } else {
+            false
+        };
+
+        unsafe {
+            (tex_vtbl.unlock_rect)(texture, 0);
+        }
+        ok
+    }
+
+    /// 讀取距離鏡頭最近之使用者的頭部垂直仰角偏差（單位：度，正值代表頭偏高需抬頭）
+    pub fn read_head_pitch_offset_deg(&self) -> Option<f32> {
+        if !self.skeleton_enabled {
+            return None;
+        }
+
+        let mut frame = NuiSkeletonFrame::default();
+        let hr = unsafe { (self.vtbl().nui_skeleton_get_next_frame)(self.ptr, 0, &mut frame) };
+        if hr < 0 {
+            return None;
+        }
+
+        let mut best_z = f32::MAX;
+        let mut best_offset = None;
+
+        for skel in &frame.skeleton_data {
+            // eTrackingState == 2 (NUI_SKELETON_TRACKED)
+            if skel.e_tracking_state != 2 {
+                continue;
+            }
+            // 確認頭部關節為已追蹤 (2) 或推論 (1)
+            if skel.e_skeleton_position_tracking_state[NUI_SKELETON_POSITION_HEAD] == 0 {
+                continue;
+            }
+            let head = skel.skeleton_positions[NUI_SKELETON_POSITION_HEAD];
+            if head.z > 0.3 && head.z < best_z {
+                best_z = head.z;
+                // 在 Kinect 空間中 +Y 向上、+Z 向前，atan2(y, z) 即為頭部相對鏡頭中心線的仰角偏差
+                best_offset = Some(head.y.atan2(head.z).to_degrees());
+            }
+        }
+
+        best_offset
     }
 
     /// 嘗試擷取下一張 640x480 彩色影像並轉為 RGBA8 格式寫入 `out_rgba`
@@ -639,6 +927,8 @@ mod tests {
         assert_eq!(size_of::<NuiImageViewArea>(), 12);
         assert_eq!(size_of::<NuiLockedRect>(), 16);
         assert_eq!(size_of::<NuiImageFrame>(), 48);
+        assert_eq!(size_of::<NuiSkeletonData>(), 436);
+        assert_eq!(size_of::<NuiSkeletonFrame>(), 2672);
     }
 
     /// 實機硬體測試（需手動以 `--ignored` 執行）：驗證開啟 640x480 彩色串流並成功擷取至少一幀影像

@@ -80,6 +80,7 @@ struct AppConfig {
     mirror_horizontal: bool,
     show_grid: bool,
     auto_start_vcam: bool,
+    auto_tilt_enabled: bool,
     presets: Vec<AnglePreset>,
     effects: EffectSettings,
 }
@@ -90,6 +91,7 @@ impl Default for AppConfig {
             mirror_horizontal: true,
             show_grid: true,
             auto_start_vcam: true,
+            auto_tilt_enabled: false,
             presets: vec![
                 AnglePreset {
                     name: "坐姿".to_string(),
@@ -141,6 +143,7 @@ enum WorkerCommand {
     Connect,
     Release,
     SetAngle(i32),
+    SetAutoTilt(bool),
     UpdateEffects(EffectSettings),
     CaptureBackground,
     ClearBackground,
@@ -159,6 +162,7 @@ struct SharedState {
     vcam_message: String,
     has_captured_bg: bool,
     bg_load_status: String,
+    head_offset_deg: Option<f32>,
     actual_angle: Option<i32>,
     target_angle: Option<i32>,
     accelerometer: Option<Vector4>,
@@ -180,6 +184,7 @@ impl Default for SharedState {
             vcam_message: "尚未啟動虛擬鏡頭輸出".to_string(),
             has_captured_bg: false,
             bg_load_status: String::new(),
+            head_offset_deg: None,
             actual_angle: None,
             target_angle: None,
             accelerometer: None,
@@ -334,6 +339,7 @@ fn spawn_capture_worker(
     mirror_flag: Arc<AtomicBool>,
     initial_effects: EffectSettings,
     auto_start_vcam: bool,
+    initial_auto_tilt: bool,
     rx: Receiver<WorkerCommand>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -355,6 +361,8 @@ fn spawn_capture_worker(
         }
 
         let mut pending_angle: Option<i32> = None;
+        let mut auto_tilt = initial_auto_tilt;
+        let mut off_center_since: Option<Instant> = None;
         let mut capture_bg_next_frame = false;
         let mut last_motor_move: Option<Instant> = None;
         let mut last_telemetry = Instant::now() - Duration::from_secs(10);
@@ -362,6 +370,7 @@ fn spawn_capture_worker(
         let mut fps_frame_count: u32 = 0;
         let mut frame_seq_counter: u64 = 0;
         let mut local_rgba: Vec<u8> = Vec::with_capacity(COLOR_WIDTH * COLOR_HEIGHT * 4);
+        let mut depth_mask_buf: Vec<u8> = vec![0u8; COLOR_WIDTH * COLOR_HEIGHT];
 
         // 探索所有攝影機並自動連線第一個可用來源
         let sources = discover_sources(kinect_runtime.as_ref());
@@ -424,11 +433,14 @@ fn spawn_capture_worker(
                     }
                     WorkerCommand::SelectSource(new_src) => {
                         pending_angle = None;
+                        off_center_since = None;
                         active_capture = None;
+                        processor.clear_depth_mask();
                         current_source = Some(new_src.clone());
                         if let Ok(mut st) = shared.lock() {
                             st.selected_source = Some(new_src.clone());
                             st.actual_angle = None;
+                            st.head_offset_deg = None;
                             st.accelerometer = None;
                             st.motor_moving = false;
                         }
@@ -474,6 +486,10 @@ fn spawn_capture_worker(
                         if let Ok(mut st) = shared.lock() {
                             st.target_angle = Some(clamped);
                         }
+                    }
+                    WorkerCommand::SetAutoTilt(enabled) => {
+                        auto_tilt = enabled;
+                        off_center_since = None;
                     }
                     WorkerCommand::UpdateEffects(new_effects) => {
                         effects = new_effects;
@@ -569,7 +585,20 @@ fn spawn_capture_worker(
             let read_outcome = match active_capture.as_mut() {
                 Some(ActiveCapture::Kinect(s)) => {
                     let mirror = mirror_flag.load(Ordering::Relaxed);
-                    s.read_color_frame_rgba(33, mirror, &mut local_rgba)
+                    let got_color = s.read_color_frame_rgba(33, mirror, &mut local_rgba);
+                    if matches!(got_color, Ok(true))
+                        && effects.virtual_bg != VirtualBgMode::Off
+                        && effects.use_kinect_depth_bg
+                    {
+                        if s.read_depth_foreground_mask(
+                            effects.kinect_depth_max_mm,
+                            mirror,
+                            &mut depth_mask_buf,
+                        ) {
+                            processor.set_depth_mask(&depth_mask_buf);
+                        }
+                    }
+                    got_color
                 }
                 Some(ActiveCapture::Webcam(cam)) => {
                     let mirror = mirror_flag.load(Ordering::Relaxed);
@@ -631,13 +660,40 @@ fn spawn_capture_worker(
                 }
             }
 
-            // 僅在 Kinect 連線時每 500ms 輪詢仰角與加速度計
+            // 僅在 Kinect 連線時讀取頭部追焦偏移與每 500ms 輪詢仰角與加速度計
             if let Some(ActiveCapture::Kinect(s)) = active_capture.as_mut() {
+                let head_offset = s.read_head_pitch_offset_deg();
+                if auto_tilt && pending_angle.is_none() {
+                    if let Some(offset) = head_offset {
+                        if offset.abs() > 4.5 {
+                            let since = off_center_since.get_or_insert_with(Instant::now);
+                            let cooldown_ok = last_motor_move
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(3500));
+                            if since.elapsed() >= Duration::from_millis(1500) && cooldown_ok {
+                                if let Ok(cur_angle) = s.get_elevation_angle() {
+                                    let step = offset.round().clamp(-8.0, 8.0) as i32;
+                                    let target =
+                                        (cur_angle + step).clamp(ELEVATION_MIN, ELEVATION_MAX);
+                                    if target != cur_angle {
+                                        pending_angle = Some(target);
+                                        off_center_since = None;
+                                    }
+                                }
+                            }
+                        } else {
+                            off_center_since = None;
+                        }
+                    } else {
+                        off_center_since = None;
+                    }
+                }
+
                 if last_telemetry.elapsed() >= Duration::from_millis(500) {
                     last_telemetry = Instant::now();
                     let angle = s.get_elevation_angle().ok();
                     let acc = s.get_accelerometer().ok();
                     if let Ok(mut st) = shared.lock() {
+                        st.head_offset_deg = head_offset;
                         if let Some(a) = angle {
                             st.actual_angle = Some(a);
                         }
@@ -810,6 +866,7 @@ impl KinectTiltApp {
             Arc::clone(&mirror_flag),
             config.effects.clone(),
             config.auto_start_vcam,
+            config.auto_tilt_enabled,
             cmd_rx,
         );
 
@@ -1162,6 +1219,7 @@ impl KinectTiltApp {
         vcam_msg: &str,
         has_captured_bg: bool,
         bg_load_status: &str,
+        head_offset_deg: Option<f32>,
         actual_angle: Option<i32>,
         accelerometer: Option<Vector4>,
         motor_moving: bool,
@@ -1203,12 +1261,15 @@ impl KinectTiltApp {
                 is_kinect,
                 vcam_state,
                 vcam_msg,
+                head_offset_deg,
                 actual_angle,
                 accelerometer,
                 motor_moving,
                 cooldown_remaining,
             ),
-            ControlTab::Effects => self.ui_effects_tab(ui, has_captured_bg, bg_load_status),
+            ControlTab::Effects => {
+                self.ui_effects_tab(ui, is_kinect, has_captured_bg, bg_load_status)
+            }
         });
     }
 
@@ -1223,6 +1284,7 @@ impl KinectTiltApp {
         is_kinect: bool,
         vcam_state: &VCamState,
         vcam_msg: &str,
+        head_offset_deg: Option<f32>,
         actual_angle: Option<i32>,
         accelerometer: Option<Vector4>,
         motor_moving: bool,
@@ -1467,6 +1529,32 @@ impl KinectTiltApp {
                     }
 
                     ui.separator();
+                    // 自動追焦仰角 (Auto-Tilt) 開關與即時狀態
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.config.auto_tilt_enabled, "自動追焦仰角 (Auto-Tilt)")
+                            .on_hover_text("偵測頭部偏離畫面中心超過 4.5° 並停留 1.5 秒時自動微調馬達")
+                            .changed()
+                        {
+                            let _ = self
+                                .cmd_tx
+                                .send(WorkerCommand::SetAutoTilt(self.config.auto_tilt_enabled));
+                            save_config(&self.config);
+                        }
+                    });
+                    if self.config.auto_tilt_enabled && is_kinect {
+                        let track_msg = match head_offset_deg {
+                            Some(off) => format!("骨架追蹤中：頭部偏差 {:+.1}°", off),
+                            None => "骨架追蹤中：尚未偵測到頭部（請面對鏡頭）".to_string(),
+                        };
+                        ui.label(
+                            egui::RichText::new(track_msg)
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                        );
+                    }
+
+                    ui.separator();
                     ui.label(egui::RichText::new("常用預設角度").size(13.0));
 
                     let mut apply_angle: Option<i32> = None;
@@ -1556,10 +1644,11 @@ impl KinectTiltApp {
             });
     }
 
-    /// 分頁 2：Phase 4 + Phase 5（隱私遮罩、虛擬背景、風格濾鏡、柔膚美肌與色彩調校）
+    /// 分頁 2：Phase 4 + Phase 5 + Phase 6（隱私遮罩、虛擬背景與硬體深度去背、風格濾鏡、美肌與色彩調校）
     fn ui_effects_tab(
         &mut self,
         ui: &mut egui::Ui,
+        is_kinect: bool,
         has_captured_bg: bool,
         bg_load_status: &str,
     ) {
@@ -1628,41 +1717,55 @@ impl KinectTiltApp {
 
         ui.add_space(8.0);
 
-        // --- 區塊 2：虛擬背景去背與更換（通用於 Kinect 與所有 Webcam） ---
+        // --- 區塊 2：虛擬背景去背與更換（支援 Kinect 硬體深度去背 / 通用空白背景減除） ---
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(28, 32, 40))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.strong(egui::RichText::new("虛擬背景去背").size(14.5));
-                ui.label(
-                    egui::RichText::new("先離席 1 秒點「擷取空白背景」，坐回畫面即可去背換背景")
-                        .size(11.5)
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                );
-                ui.add_space(4.0);
 
-                ui.horizontal(|ui| {
+                let using_hw_depth = is_kinect && self.config.effects.use_kinect_depth_bg;
+                ui.add_enabled_ui(is_kinect, |ui| {
                     if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(if has_captured_bg {
-                                    "重新擷取空白背景"
-                                } else {
-                                    "擷取空白背景"
-                                })
-                                .strong(),
-                            )
-                            .fill(egui::Color32::from_rgb(37, 99, 235)),
+                        .checkbox(
+                            &mut self.config.effects.use_kinect_depth_bg,
+                            "Kinect 紅外線硬體深度去背（免擷取空白背景）",
                         )
-                        .clicked()
+                        .changed()
                     {
-                        let _ = self.cmd_tx.send(WorkerCommand::CaptureBackground);
-                    }
-                    if has_captured_bg && ui.button("清除").clicked() {
-                        let _ = self.cmd_tx.send(WorkerCommand::ClearBackground);
+                        changed = true;
                     }
                 });
+
+                if !using_hw_depth {
+                    ui.label(
+                        egui::RichText::new("先離席 1 秒點「擷取空白背景」，坐回畫面即可去背換背景")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if has_captured_bg {
+                                        "重新擷取空白背景"
+                                    } else {
+                                        "擷取空白背景"
+                                    })
+                                    .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(37, 99, 235)),
+                            )
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(WorkerCommand::CaptureBackground);
+                        }
+                        if has_captured_bg && ui.button("清除").clicked() {
+                            let _ = self.cmd_tx.send(WorkerCommand::ClearBackground);
+                        }
+                    });
+                }
 
                 if !bg_load_status.is_empty() {
                     ui.label(
@@ -1670,7 +1773,9 @@ impl KinectTiltApp {
                             .size(11.5)
                             .color(egui::Color32::from_rgb(134, 239, 172)),
                     );
-                } else if self.config.effects.virtual_bg != VirtualBgMode::Off && !has_captured_bg
+                } else if self.config.effects.virtual_bg != VirtualBgMode::Off
+                    && !using_hw_depth
+                    && !has_captured_bg
                 {
                     ui.label(
                         egui::RichText::new("⚠ 尚未擷取空白背景，請先點上方按鈕擷取")
@@ -1702,7 +1807,21 @@ impl KinectTiltApp {
                     });
 
                 if self.config.effects.virtual_bg != VirtualBgMode::Off {
-                    if ui
+                    if using_hw_depth {
+                        let mut meters = self.config.effects.kinect_depth_max_mm as f32 / 1000.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut meters, 0.8..=3.5)
+                                    .text("前景距離門檻")
+                                    .suffix(" m"),
+                            )
+                            .changed()
+                        {
+                            self.config.effects.kinect_depth_max_mm =
+                                (meters * 1000.0).round() as u16;
+                            changed = true;
+                        }
+                    } else if ui
                         .add(
                             egui::Slider::new(&mut self.config.effects.bg_threshold, 10..=80)
                                 .text("去背靈敏度"),
@@ -1901,6 +2020,7 @@ impl eframe::App for KinectTiltApp {
             vcam_msg,
             has_captured_bg,
             bg_load_status,
+            head_offset_deg,
             actual_angle,
             accelerometer,
             motor_moving,
@@ -1922,6 +2042,7 @@ impl eframe::App for KinectTiltApp {
                     st.vcam_message.clone(),
                     st.has_captured_bg,
                     st.bg_load_status.clone(),
+                    st.head_offset_deg,
                     st.actual_angle,
                     st.accelerometer,
                     st.motor_moving,
@@ -1938,6 +2059,7 @@ impl eframe::App for KinectTiltApp {
                     String::new(),
                     false,
                     String::new(),
+                    None,
                     None,
                     None,
                     false,
@@ -2003,6 +2125,7 @@ impl eframe::App for KinectTiltApp {
                     &vcam_msg,
                     has_captured_bg,
                     &bg_load_status,
+                    head_offset_deg,
                     actual_angle,
                     accelerometer,
                     motor_moving,

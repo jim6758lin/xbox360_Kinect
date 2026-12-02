@@ -100,6 +100,10 @@ pub struct EffectSettings {
     pub bg_threshold: i32,
     /// 自訂背景圖片檔案路徑
     pub custom_bg_path: String,
+    /// 是否優先使用 Xbox 360 Kinect 紅外線硬體深度＋玩家索引去背
+    pub use_kinect_depth_bg: bool,
+    /// Kinect 硬體深度去背的前景最大距離（公釐，800 ~ 3500 mm）
+    pub kinect_depth_max_mm: u16,
 }
 
 impl Default for EffectSettings {
@@ -116,6 +120,8 @@ impl Default for EffectSettings {
             virtual_bg: VirtualBgMode::Off,
             bg_threshold: 32,
             custom_bg_path: String::new(),
+            use_kinect_depth_bg: true,
+            kinect_depth_max_mm: 1800,
         }
     }
 }
@@ -150,6 +156,7 @@ pub struct EffectsProcessor {
     scratch: Vec<u8>,
     temp_row: Vec<u8>,
     captured_bg: Option<Vec<u8>>,
+    depth_mask: Option<Vec<u8>>,
     custom_bg_rgba: Option<Vec<u8>>,
     studio_blue_bg: Vec<u8>,
     warm_study_bg: Vec<u8>,
@@ -163,10 +170,26 @@ impl EffectsProcessor {
             scratch: vec![0u8; len],
             temp_row: vec![0u8; len],
             captured_bg: None,
+            depth_mask: None,
             custom_bg_rgba: None,
             studio_blue_bg: generate_gradient_bg([14, 28, 56], [28, 86, 148], true),
             warm_study_bg: generate_gradient_bg([46, 32, 24], [116, 78, 48], false),
         }
+    }
+
+    /// 更新最新一幀 Kinect 硬體深度＋玩家對齊遮罩（640x480，0=背景, 255=前景）
+    pub fn set_depth_mask(&mut self, mask: &[u8]) {
+        if mask.len() == VCAM_WIDTH * VCAM_HEIGHT {
+            match self.depth_mask.as_mut() {
+                Some(buf) => buf.copy_from_slice(mask),
+                None => self.depth_mask = Some(mask.to_vec()),
+            }
+        }
+    }
+
+    /// 清除 Kinect 硬體深度遮罩（切換為一般 Webcam 時呼叫）
+    pub fn clear_depth_mask(&mut self) {
+        self.depth_mask = None;
     }
 
     /// 擷取目前無人畫面作為虛擬去背的參考背景
@@ -267,12 +290,12 @@ impl EffectsProcessor {
         }
     }
 
-    /// 虛擬背景合成（透過空白參考背景減除＋邊緣羽化，分離人物與背景）
+    /// 虛擬背景合成（優先使用 Kinect 硬體深度遮罩，否則退回空白參考背景減除法）
     fn apply_virtual_background(&mut self, rgba: &mut [u8], settings: &EffectSettings) {
-        let Some(ref_bg) = self.captured_bg.clone() else {
-            // 若尚未擷取空白背景且選擇背景虛化，改為輕度整體柔化提示；否則保持原圖
+        let use_depth = settings.use_kinect_depth_bg && self.depth_mask.is_some();
+        if !use_depth && self.captured_bg.is_none() {
             return;
-        };
+        }
 
         // 準備目標背景緩衝區（寫入 self.temp_row 避免重複配置）
         match settings.virtual_bg {
@@ -296,6 +319,44 @@ impl EffectsProcessor {
             }
         }
 
+        if use_depth {
+            let mask = self.depth_mask.as_ref().unwrap();
+            let w = VCAM_WIDTH;
+            let h = VCAM_HEIGHT;
+            // 對硬體遮罩做輕量 3x3 盒狀平均羽化，讓人物邊緣更自然不生硬
+            for y in 0..h {
+                let y0 = y.saturating_sub(1);
+                let y1 = (y + 1).min(h - 1);
+                for x in 0..w {
+                    let x0 = x.saturating_sub(1);
+                    let x1 = (x + 1).min(w - 1);
+                    let mut sum = 0u32;
+                    let mut cnt = 0u32;
+                    for yy in y0..=y1 {
+                        for xx in x0..=x1 {
+                            sum += mask[yy * w + xx] as u32;
+                            cnt += 1;
+                        }
+                    }
+                    let fg_alpha = (sum as f32 / (cnt as f32 * 255.0)).clamp(0.0, 1.0);
+                    if fg_alpha < 0.99 {
+                        let p = (y * w + x) * 4;
+                        let bg_alpha = 1.0 - fg_alpha;
+                        rgba[p] = (rgba[p] as f32 * fg_alpha + self.temp_row[p] as f32 * bg_alpha)
+                            .clamp(0.0, 255.0) as u8;
+                        rgba[p + 1] = (rgba[p + 1] as f32 * fg_alpha
+                            + self.temp_row[p + 1] as f32 * bg_alpha)
+                            .clamp(0.0, 255.0) as u8;
+                        rgba[p + 2] = (rgba[p + 2] as f32 * fg_alpha
+                            + self.temp_row[p + 2] as f32 * bg_alpha)
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            return;
+        }
+
+        let ref_bg = self.captured_bg.as_ref().unwrap();
         let thresh = settings.bg_threshold.clamp(10, 80) as f32;
         let feather = 18.0_f32;
 
@@ -306,7 +367,6 @@ impl EffectsProcessor {
             let dg = (rgba[p + 1] as f32 - ref_bg[p + 1] as f32).abs();
             let db = (rgba[p + 2] as f32 - ref_bg[p + 2] as f32).abs();
 
-            // 結合最大通道差與平均差，減少輕微陰影造成的誤判
             let max_d = dr.max(dg).max(db);
             let avg_d = (dr + dg + db) * 0.3333;
             let dist = max_d * 0.55 + avg_d * 0.45;
@@ -732,11 +792,17 @@ mod tests {
         proc.process_in_place(&mut frame, &settings, 0);
         assert_eq!(frame[0], 120);
 
-        // 測試背景去背
+        // 測試背景去背與 Kinect 硬體深度遮罩去背
         proc.set_captured_background(&frame);
         assert!(proc.has_captured_background());
+        settings.use_kinect_depth_bg = false;
         settings.virtual_bg = VirtualBgMode::StudioBlue;
         proc.process_in_place(&mut frame, &settings, 1);
+
+        let depth_mask = vec![255u8; VCAM_WIDTH * VCAM_HEIGHT];
+        proc.set_depth_mask(&depth_mask);
+        settings.use_kinect_depth_bg = true;
+        proc.process_in_place(&mut frame, &settings, 2);
 
         // 測試六種風格濾鏡
         settings.virtual_bg = VirtualBgMode::Off;
