@@ -587,6 +587,16 @@ impl Default for GestureRecognizer {
     }
 }
 
+/// 每幀傳入粒子／特效系統的骨架 2D 投影資訊（供長劍追蹤與投籃互動使用）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SkeletonOverlayInput {
+    pub right_hand_px: Option<(f32, f32)>,
+    pub right_elbow_px: Option<(f32, f32)>,
+    pub left_hand_px: Option<(f32, f32)>,
+    pub hands_above_head: bool,
+    pub hand_span_m: f32,
+}
+
 /// 單一浮動粒子實例
 struct Particle {
     kind: ParticleKind,
@@ -629,6 +639,30 @@ struct FlameAuraEffect {
     lifetime: f32,
 }
 
+/// 雙手頭頂持球投籃 → 右上角空心入網互動特效狀態
+enum BasketballPhase {
+    Holding {
+        pos: (f32, f32),
+        min_span: f32,
+        lost_time: f32,
+    },
+    FlyingOut {
+        pos: (f32, f32),
+        vx: f32,
+        vy: f32,
+        age: f32,
+        spin: f32,
+    },
+    HoopAndSwish {
+        hoop_age: f32,
+        ball_pos: (f32, f32),
+        ball_vy: f32,
+        spin: f32,
+        swished: bool,
+        swish_age: f32,
+    },
+}
+
 /// 640x480 畫面疊加粒子與手勢特效系統（所有通話參與者都能看到）
 pub struct ParticleSystem {
     particles: Vec<Particle>,
@@ -636,6 +670,9 @@ pub struct ParticleSystem {
     sword: Option<EnergySwordEffect>,
     plaque: Option<PlaqueEffect>,
     flame_aura: Option<FlameAuraEffect>,
+    basketball: Option<BasketballPhase>,
+    hands_together_above_since: Option<Instant>,
+    basketball_cooldown_until: Instant,
     plaque_sprite: Option<Vec<u8>>,
     plaque_w: usize,
     plaque_h: usize,
@@ -653,6 +690,9 @@ impl ParticleSystem {
             sword: None,
             plaque: None,
             flame_aura: None,
+            basketball: None,
+            hands_together_above_since: None,
+            basketball_cooldown_until: Instant::now() - Duration::from_secs(5),
             plaque_sprite: sprite,
             plaque_w: pw,
             plaque_h: ph,
@@ -713,6 +753,18 @@ impl ParticleSystem {
         self.flame_aura.is_some()
     }
 
+    /// 手動試放「投籃飛出 → 2 秒後右上角籃球架空心入網」特效
+    pub fn trigger_basketball_shot(&mut self) {
+        let speed = 680.0_f32;
+        self.basketball = Some(BasketballPhase::FlyingOut {
+            pos: (320.0, 175.0),
+            vx: speed * 0.7071,
+            vy: -speed * 0.7071,
+            age: 0.0,
+            spin: 0.0,
+        });
+    }
+
     /// 由畫面底部噴出一批指定種類的浮動圖示粒子
     pub fn spawn_burst(&mut self, kind: ParticleKind, count: usize) {
         for i in 0..count {
@@ -741,7 +793,7 @@ impl ParticleSystem {
     pub fn update_and_render(
         &mut self,
         rgba: &mut [u8],
-        hand_and_elbow_px: Option<((f32, f32), (f32, f32))>,
+        overlay: SkeletonOverlayInput,
         fg_mask: Option<&[u8]>,
     ) {
         let now = Instant::now();
@@ -799,7 +851,9 @@ impl ParticleSystem {
             if sword.age >= sword.lifetime {
                 self.sword = None;
             } else {
-                if let Some((hand_px, elbow_px)) = hand_and_elbow_px {
+                if let (Some(hand_px), Some(elbow_px)) =
+                    (overlay.right_hand_px, overlay.right_elbow_px)
+                {
                     // 平滑追蹤拳頭位置與前臂指向
                     sword.last_hand_px.0 = sword.last_hand_px.0 * 0.35 + hand_px.0 * 0.65;
                     sword.last_hand_px.1 = sword.last_hand_px.1 * 0.35 + hand_px.1 * 0.65;
@@ -836,6 +890,185 @@ impl ParticleSystem {
                     self.plaque_h,
                 );
             }
+        }
+
+        // 5. 更新並繪製「頭上持球投籃 → 2秒後右上角籃球架空心入網」互動特效
+        self.update_and_render_basketball(rgba, overlay, dt, now);
+    }
+
+    /// 處理頭頂雙手持球、分開投出（45°飛出）與 2 秒後右上角籃球架空心入網
+    fn update_and_render_basketball(
+        &mut self,
+        rgba: &mut [u8],
+        overlay: SkeletonOverlayInput,
+        dt: f32,
+        now: Instant,
+    ) {
+        // 若尚未進入投籃流程，偵測「雙手拳頭在頭上靠攏」持球
+        if self.basketball.is_none() {
+            if now >= self.basketball_cooldown_until
+                && overlay.hands_above_head
+                && overlay.hand_span_m < 0.30
+            {
+                if let (Some(lh), Some(rh)) = (overlay.left_hand_px, overlay.right_hand_px) {
+                    let since = self.hands_together_above_since.get_or_insert(now);
+                    if now.duration_since(*since) >= Duration::from_millis(120) {
+                        let mid = ((lh.0 + rh.0) * 0.5, (lh.1 + rh.1) * 0.5 - 12.0);
+                        self.basketball = Some(BasketballPhase::Holding {
+                            pos: mid,
+                            min_span: overlay.hand_span_m,
+                            lost_time: 0.0,
+                        });
+                        self.hands_together_above_since = None;
+                    }
+                }
+            } else {
+                self.hands_together_above_since = None;
+            }
+        }
+
+        let mut next_state: Option<BasketballPhase> = None;
+        let mut clear_state = false;
+        let mut spawn_swish_sparkles = false;
+
+        if let Some(state) = self.basketball.as_mut() {
+            match state {
+                BasketballPhase::Holding {
+                    pos,
+                    min_span,
+                    lost_time,
+                } => {
+                    if let (Some(lh), Some(rh)) = (overlay.left_hand_px, overlay.right_hand_px) {
+                        let mid = ((lh.0 + rh.0) * 0.5, (lh.1 + rh.1) * 0.5 - 12.0);
+                        pos.0 = pos.0 * 0.4 + mid.0 * 0.6;
+                        pos.1 = pos.1 * 0.4 + mid.1 * 0.6;
+                        if overlay.hand_span_m < *min_span {
+                            *min_span = overlay.hand_span_m;
+                        }
+                        // 雙手分開超過門檻即視為把球投出，朝右手分開方向以向上 45° 飛出畫面
+                        if overlay.hand_span_m > 0.36
+                            || overlay.hand_span_m - *min_span > 0.14
+                        {
+                            let dir_x = if rh.0 >= pos.0 { 1.0 } else { -1.0 };
+                            let speed = 680.0_f32;
+                            next_state = Some(BasketballPhase::FlyingOut {
+                                pos: *pos,
+                                vx: dir_x * speed * 0.7071,
+                                vy: -speed * 0.7071,
+                                age: 0.0,
+                                spin: 0.0,
+                            });
+                        } else if overlay.hands_above_head {
+                            *lost_time = 0.0;
+                        } else {
+                            *lost_time += dt;
+                            if *lost_time > 0.45 {
+                                clear_state = true;
+                            }
+                        }
+                    } else {
+                        *lost_time += dt;
+                        if *lost_time > 0.45 {
+                            clear_state = true;
+                        }
+                    }
+
+                    if next_state.is_none() && !clear_state {
+                        draw_basketball(rgba, pos.0, pos.1, 28.0, 0.2, 1.0);
+                    }
+                }
+                BasketballPhase::FlyingOut {
+                    pos,
+                    vx,
+                    vy,
+                    age,
+                    spin,
+                } => {
+                    *age += dt;
+                    pos.0 += *vx * dt;
+                    pos.1 += *vy * dt;
+                    *spin += dt * 12.0;
+
+                    if pos.0 > -45.0
+                        && pos.0 < VCAM_WIDTH as f32 + 45.0
+                        && pos.1 > -45.0
+                        && pos.1 < VCAM_HEIGHT as f32 + 45.0
+                    {
+                        draw_basketball(rgba, pos.0, pos.1, 26.0, *spin, 1.0);
+                    }
+
+                    // 投出後過 2 秒，右上後方浮現籃球架並讓球由畫面上方落下空心入網
+                    if *age >= 2.0 {
+                        next_state = Some(BasketballPhase::HoopAndSwish {
+                            hoop_age: 0.0,
+                            ball_pos: (516.0, -34.0),
+                            ball_vy: 140.0,
+                            spin: 0.0,
+                            swished: false,
+                            swish_age: 0.0,
+                        });
+                    }
+                }
+                BasketballPhase::HoopAndSwish {
+                    hoop_age,
+                    ball_pos,
+                    ball_vy,
+                    spin,
+                    swished,
+                    swish_age,
+                } => {
+                    *hoop_age += dt;
+                    *ball_vy += 980.0 * dt;
+                    ball_pos.1 += *ball_vy * dt;
+                    *spin += dt * 7.5;
+
+                    let rim_x = 516.0_f32;
+                    let rim_y = 198.0_f32;
+                    if !*swished && ball_pos.1 >= rim_y {
+                        *swished = true;
+                        *swish_age = 0.0;
+                        spawn_swish_sparkles = true;
+                    }
+                    if *swished {
+                        *swish_age += dt;
+                    }
+
+                    let alpha = if *hoop_age < 0.25 {
+                        *hoop_age / 0.25
+                    } else if *hoop_age > 2.15 {
+                        ((2.65 - *hoop_age) / 0.50).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+
+                    let swish_flare = if *swished && *swish_age < 0.45 {
+                        (1.0 - *swish_age / 0.45) * (std::f32::consts::PI * *swish_age / 0.45).sin()
+                    } else {
+                        0.0
+                    };
+
+                    // 先畫籃板與後方網線，再畫墜落的籃球，最後畫籃框前緣營造空心入網立體感
+                    draw_basketball_hoop_back(rgba, rim_x, rim_y, swish_flare, alpha);
+                    if ball_pos.1 < VCAM_HEIGHT as f32 + 40.0 {
+                        draw_basketball(rgba, ball_pos.0, ball_pos.1, 21.0, *spin, alpha);
+                    }
+                    draw_basketball_hoop_front(rgba, rim_x, rim_y, swish_flare, alpha);
+
+                    if *hoop_age >= 2.65 {
+                        clear_state = true;
+                    }
+                }
+            }
+        }
+
+        if spawn_swish_sparkles {
+            self.spawn_burst(ParticleKind::Sparkle, 14);
+        }
+        if let Some(ns) = next_state {
+            self.basketball = Some(ns);
+        } else if clear_state {
+            self.basketball = None;
+            self.basketball_cooldown_until = now + Duration::from_secs(2);
         }
     }
 }
@@ -1436,6 +1669,171 @@ fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime
     }
 }
 
+/// 繪製帶有黑色弧形球縫與 3D 立體高光的橘色籃球
+fn draw_basketball(rgba: &mut [u8], cx: f32, cy: f32, radius: f32, spin: f32, alpha: f32) {
+    if alpha <= 0.01 {
+        return;
+    }
+    let min_x = (cx - radius - 2.0).floor().max(0.0) as usize;
+    let max_x = (cx + radius + 2.0).ceil().min(VCAM_WIDTH as f32 - 1.0) as usize;
+    let min_y = (cy - radius - 2.0).floor().max(0.0) as usize;
+    let max_y = (cy + radius + 2.0).ceil().min(VCAM_HEIGHT as f32 - 1.0) as usize;
+
+    let cos_s = spin.cos();
+    let sin_s = spin.sin();
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = (px as f32 - cx) / radius;
+            let dy = (py as f32 - cy) / radius;
+            let r2 = dx * dx + dy * dy;
+            if r2 > 1.0 {
+                continue;
+            }
+            let edge_aa = ((1.0 - r2.sqrt()) * radius * 0.9).clamp(0.0, 1.0) * alpha;
+
+            // 旋轉球面座標繪製經典十字與雙弧線球縫
+            let rx = dx * cos_s - dy * sin_s;
+            let ry = dx * sin_s + dy * cos_s;
+            let seam_h = ry.abs() < 0.055;
+            let seam_v = rx.abs() < 0.055;
+            let seam_arc1 = ((rx - 0.58).powi(2) * 1.4 + ry * ry * 0.55 - 0.36).abs() < 0.055;
+            let seam_arc2 = ((rx + 0.58).powi(2) * 1.4 + ry * ry * 0.55 - 0.36).abs() < 0.055;
+            let is_seam = seam_h || seam_v || seam_arc1 || seam_arc2;
+
+            // 左上方 3D 球面打光
+            let light = ((0.65 - (dx + 0.35) * 0.45 - (dy + 0.35) * 0.45) + 0.35).clamp(0.42, 1.18);
+            let (br, bg, bb) = if is_seam {
+                (28.0, 22.0, 20.0)
+            } else {
+                (
+                    (238.0 * light).min(255.0),
+                    (112.0 * light).min(255.0),
+                    (24.0 * light).min(255.0),
+                )
+            };
+
+            let idx = (py * VCAM_WIDTH + px) * 4;
+            let inv = 1.0 - edge_aa;
+            rgba[idx] = (rgba[idx] as f32 * inv + br * edge_aa) as u8;
+            rgba[idx + 1] = (rgba[idx + 1] as f32 * inv + bg * edge_aa) as u8;
+            rgba[idx + 2] = (rgba[idx + 2] as f32 * inv + bb * edge_aa) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+}
+
+/// 繪製右上角籃球架後半部（透明玻璃籃板、投籃方框與球網背側）
+fn draw_basketball_hoop_back(
+    rgba: &mut [u8],
+    rim_x: f32,
+    rim_y: f32,
+    swish_flare: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.01 {
+        return;
+    }
+    // 籃板區域（位於籃框後方上方）
+    let bx0 = (rim_x - 66.0).max(0.0) as usize;
+    let bx1 = (rim_x + 66.0).min(VCAM_WIDTH as f32 - 1.0) as usize;
+    let by0 = (rim_y - 84.0).max(0.0) as usize;
+    let by1 = (rim_y + 10.0).min(VCAM_HEIGHT as f32 - 1.0) as usize;
+
+    for py in by0..=by1 {
+        for px in bx0..=bx1 {
+            let border = px <= bx0 + 3 || px >= bx1.saturating_sub(3) || py <= by0 + 3 || py >= by1.saturating_sub(3);
+            let sq_x0 = rim_x as usize - 24;
+            let sq_x1 = rim_x as usize + 24;
+            let sq_y0 = rim_y as usize - 38;
+            let sq_y1 = rim_y as usize - 2;
+            let shooter_sq = (px >= sq_x0 && px <= sq_x1 && py >= sq_y0 && py <= sq_y1)
+                && (px <= sq_x0 + 2 || px >= sq_x1 - 2 || py <= sq_y0 + 2 || py >= sq_y1 - 2);
+
+            let (cr, cg, cb, a) = if border || shooter_sq {
+                (239.0, 68.0, 68.0, 0.90 * alpha)
+            } else {
+                (241.0, 245.0, 249.0, 0.42 * alpha)
+            };
+            let idx = (py * VCAM_WIDTH + px) * 4;
+            let inv = 1.0 - a;
+            rgba[idx] = (rgba[idx] as f32 * inv + cr * a) as u8;
+            rgba[idx + 1] = (rgba[idx + 1] as f32 * inv + cg * a) as u8;
+            rgba[idx + 2] = (rgba[idx + 2] as f32 * inv + cb * a) as u8;
+        }
+    }
+
+    // 籃框後緣（深橘色橢圓）
+    draw_glow_segment(
+        rgba,
+        rim_x - 32.0,
+        rim_y - 2.0,
+        rim_x + 32.0,
+        rim_y - 2.0,
+        2.6,
+        [194, 65, 12],
+        0.92 * alpha,
+    );
+
+    // 繪製白色菱形球網（隨 swish_flare 往外抖動擴張）
+    let net_h = 44.0 + swish_flare * 6.0;
+    let top_half = 30.0_f32;
+    let bot_half = 17.0 + swish_flare * 12.0;
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let x_top = rim_x - top_half + frac * top_half * 2.0;
+        let x_bot = rim_x - bot_half + frac * bot_half * 2.0;
+        draw_glow_segment(
+            rgba,
+            x_top,
+            rim_y + 2.0,
+            x_bot,
+            rim_y + net_h,
+            1.1,
+            [248, 250, 252],
+            0.78 * alpha,
+        );
+    }
+    for row in 1..=3 {
+        let r_frac = row as f32 / 3.5;
+        let y_row = rim_y + r_frac * net_h;
+        let half_w = top_half * (1.0 - r_frac) + bot_half * r_frac;
+        draw_glow_segment(
+            rgba,
+            rim_x - half_w,
+            y_row,
+            rim_x + half_w,
+            y_row,
+            1.0,
+            [248, 250, 252],
+            0.72 * alpha,
+        );
+    }
+}
+
+/// 繪製籃框前緣，讓籃球落下時呈現真實「空心入網」遮擋層次
+fn draw_basketball_hoop_front(
+    rgba: &mut [u8],
+    rim_x: f32,
+    rim_y: f32,
+    _swish_flare: f32,
+    alpha: f32,
+) {
+    if alpha <= 0.01 {
+        return;
+    }
+    draw_glow_segment(
+        rgba,
+        rim_x - 33.0,
+        rim_y + 2.0,
+        rim_x + 33.0,
+        rim_y + 2.0,
+        3.0,
+        [249, 115, 22],
+        0.96 * alpha,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,11 +1862,18 @@ mod tests {
         ps.trigger_sword();
         ps.trigger_plaque();
         ps.trigger_flame_aura();
+        ps.trigger_basketball_shot();
         let mut frame = vec![20u8; VCAM_WIDTH * VCAM_HEIGHT * 4];
         let mask = vec![255u8; VCAM_WIDTH * VCAM_HEIGHT];
         ps.update_and_render(
             &mut frame,
-            Some(((400.0, 280.0), (420.0, 360.0))),
+            SkeletonOverlayInput {
+                right_hand_px: Some((400.0, 280.0)),
+                right_elbow_px: Some((420.0, 360.0)),
+                left_hand_px: Some((260.0, 280.0)),
+                hands_above_head: false,
+                hand_span_m: 0.4,
+            },
             Some(&mask),
         );
         assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);

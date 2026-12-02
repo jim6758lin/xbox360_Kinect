@@ -17,7 +17,8 @@ use kinect_tilt::effects::{
 };
 use kinect_tilt::gestures::{
     CustomPose, GestureAction, GestureRecognizer, GestureSettings, ParticleKind, ParticleSystem,
-    extract_pose_feature, project_joint_to_color_px, trigger_system_key_action,
+    SkeletonOverlayInput, extract_pose_feature, project_joint_to_color_px,
+    trigger_system_key_action,
 };
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
@@ -165,6 +166,7 @@ enum WorkerCommand {
     TriggerSword,
     TriggerPlaque,
     TriggerFlameAura,
+    TriggerBasketballShot,
     CaptureCustomPoseFeature,
     CaptureBackground,
     ClearBackground,
@@ -382,17 +384,27 @@ fn update_skeleton_tracking_and_triggers(
     shared: &Arc<Mutex<SharedState>>,
     ctx: &egui::Context,
     latest_head_x: &mut f32,
-    latest_hand_elbow_px: &mut Option<((f32, f32), (f32, f32))>,
+    skeleton_overlay: &mut SkeletonOverlayInput,
 ) {
     *latest_head_x = project_joint_to_color_px(skel.head, mirror)
         .map(|(x, _)| x)
         .unwrap_or(320.0);
-    *latest_hand_elbow_px = match (
-        project_joint_to_color_px(skel.hand_right, mirror),
-        project_joint_to_color_px(skel.elbow_right, mirror),
-    ) {
-        (Some(h), Some(e)) => Some((h, e)),
-        _ => None,
+    let rh_px = project_joint_to_color_px(skel.hand_right, mirror);
+    let re_px = project_joint_to_color_px(skel.elbow_right, mirror);
+    let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
+    let dx = skel.hand_left.x - skel.hand_right.x;
+    let dy = skel.hand_left.y - skel.hand_right.y;
+    let dz = skel.hand_left.z - skel.hand_right.z;
+    let hand_span_m = (dx * dx + dy * dy + dz * dz).sqrt();
+    let hands_above_head =
+        skel.hand_left.y >= skel.head.y - 0.08 && skel.hand_right.y >= skel.head.y - 0.08;
+
+    *skeleton_overlay = SkeletonOverlayInput {
+        right_hand_px: rh_px,
+        right_elbow_px: re_px,
+        left_hand_px: lh_px,
+        hands_above_head,
+        hand_span_m,
     };
 
     let triggered = recognizer.update(skel, gestures);
@@ -515,8 +527,8 @@ fn spawn_capture_worker(
             start_vcam_session(&mut vcam, &shared, &ctx);
         }
 
-        // 追蹤最新一幀投影至彩色影像像素的右手掌/手肘座標與頭部 X 座標（供長劍追蹤與落雷定位）
-        let mut latest_hand_elbow_px: Option<((f32, f32), (f32, f32))> = None;
+        // 追蹤最新一幀投影至彩色影像像素的骨架關節座標（供長劍追蹤、投籃互動與落雷定位）
+        let mut skeleton_overlay = SkeletonOverlayInput::default();
         let mut latest_head_x: f32 = 320.0;
 
         loop {
@@ -633,6 +645,9 @@ fn spawn_capture_worker(
                     }
                     WorkerCommand::TriggerFlameAura => {
                         particles.trigger_flame_aura();
+                    }
+                    WorkerCommand::TriggerBasketballShot => {
+                        particles.trigger_basketball_shot();
                     }
                     WorkerCommand::CaptureCustomPoseFeature => {
                         let feat = match active_capture.as_ref() {
@@ -827,14 +842,14 @@ fn spawn_capture_worker(
                                     &shared,
                                     &ctx,
                                     &mut latest_head_x,
-                                    &mut latest_hand_elbow_px,
+                                    &mut skeleton_overlay,
                                 );
                             } else {
-                                latest_hand_elbow_px = None;
+                                skeleton_overlay = SkeletonOverlayInput::default();
                             }
                         } else {
                             latest_ai_skeleton = None;
-                            latest_hand_elbow_px = None;
+                            skeleton_overlay = SkeletonOverlayInput::default();
                         }
                     }
 
@@ -842,7 +857,7 @@ fn spawn_capture_worker(
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
                     particles.update_and_render(
                         &mut local_rgba,
-                        latest_hand_elbow_px,
+                        skeleton_overlay,
                         if has_fg_mask {
                             Some(depth_mask_buf.as_slice())
                         } else {
@@ -903,10 +918,10 @@ fn spawn_capture_worker(
                         &shared,
                         &ctx,
                         &mut latest_head_x,
-                        &mut latest_hand_elbow_px,
+                        &mut skeleton_overlay,
                     );
                 } else {
-                    latest_hand_elbow_px = None;
+                    skeleton_overlay = SkeletonOverlayInput::default();
                 }
 
                 // 2. 處理自動追焦仰角 (Auto-Tilt)
@@ -2497,6 +2512,12 @@ impl KinectTiltApp {
                         let _ = self.cmd_tx.send(WorkerCommand::TriggerFlameAura);
                     }
                 });
+                if ui
+                    .add_sized([ui.available_width(), 28.0], egui::Button::new("🏀 投籃空心入網"))
+                    .clicked()
+                {
+                    let _ = self.cmd_tx.send(WorkerCommand::TriggerBasketballShot);
+                }
             });
 
         ui.add_space(8.0);
