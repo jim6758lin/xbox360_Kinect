@@ -11,6 +11,7 @@
 
 use eframe::egui;
 use kinect_tilt::ai_vision::AiVisionEngine;
+use kinect_tilt::autostart::{is_autostart_enabled, set_autostart_enabled};
 use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
 };
@@ -1103,12 +1104,15 @@ struct KinectTiltApp {
     new_pose_name: String,
     new_pose_action: GestureAction,
     pose_record_deadline: Option<Instant>,
+    launch_on_startup: bool,
+    autostart_status: String,
 }
 
 impl KinectTiltApp {
     /// 建立應用程式實例並啟動背景工作執行緒
     fn new(ctx: egui::Context) -> Self {
         let config = load_config();
+        let launch_on_startup = is_autostart_enabled();
         let shared = Arc::new(Mutex::new(SharedState::default()));
         let mirror_flag = Arc::new(AtomicBool::new(config.mirror_horizontal));
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1152,6 +1156,8 @@ impl KinectTiltApp {
             new_pose_name: "自訂手勢 1".to_string(),
             new_pose_action: GestureAction::VolumeUp,
             pose_record_deadline: None,
+            launch_on_startup,
+            autostart_status: String::new(),
         }
     }
 
@@ -1767,6 +1773,34 @@ impl KinectTiltApp {
                     }
                     if ui
                         .checkbox(
+                            &mut self.launch_on_startup,
+                            "Windows 開機時自動啟動本程式",
+                        )
+                        .changed()
+                    {
+                        match set_autostart_enabled(self.launch_on_startup) {
+                            Ok(()) => {
+                                self.autostart_status = if self.launch_on_startup {
+                                    "✓ 已設定 Windows 開機自動啟動".to_string()
+                                } else {
+                                    "已取消開機自動啟動".to_string()
+                                };
+                            }
+                            Err(e) => {
+                                self.launch_on_startup = is_autostart_enabled();
+                                self.autostart_status = e;
+                            }
+                        }
+                    }
+                    if !self.autostart_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.autostart_status)
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                        );
+                    }
+                    if ui
+                        .checkbox(
                             &mut self.config.minimize_to_tray_on_close,
                             "按關閉鈕 (X) 時縮小至系統匣常駐",
                         )
@@ -2227,12 +2261,19 @@ impl KinectTiltApp {
                 if self.config.effects.virtual_bg == VirtualBgMode::CustomImage {
                     ui.horizontal(|ui| {
                         let resp = ui.add_sized(
-                            [200.0, 24.0],
+                            [150.0, 24.0],
                             egui::TextEdit::singleline(&mut self.config.effects.custom_bg_path)
-                                .hint_text("輸入 PNG/JPG 圖片路徑..."),
+                                .hint_text("選擇或輸入圖片路徑..."),
                         );
                         if resp.lost_focus() {
                             save_config(&self.config);
+                        }
+                        if ui.button("📂 瀏覽...").clicked() {
+                            if let Some(picked) = pick_background_image_dialog() {
+                                self.config.effects.custom_bg_path = picked.clone();
+                                save_config(&self.config);
+                                let _ = self.cmd_tx.send(WorkerCommand::LoadCustomBg(picked));
+                            }
                         }
                         if ui.button("載入").clicked() {
                             save_config(&self.config);
@@ -2241,6 +2282,13 @@ impl KinectTiltApp {
                             ));
                         }
                     });
+                    if !bg_load_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(bg_load_status)
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(56, 189, 248)),
+                        );
+                    }
                 }
             });
 
@@ -2902,4 +2950,82 @@ impl eframe::App for KinectTiltApp {
             let _ = handle.join();
         }
     }
+}
+
+/// 呼叫 Windows 原生檔案選擇對話框挑選自訂背景圖片（PNG / JPG / BMP）
+fn pick_background_image_dialog() -> Option<String> {
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: isize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    let filter: Vec<u16> = "圖片檔案 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0所有檔案 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "選擇自訂虛擬背景圖片\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 1024];
+
+    // OFN_PATHMUSTEXIST (0x0800) | OFN_FILEMUSTEXIST (0x1000) | OFN_NOCHANGEDIR (0x0008)
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: 0,
+        h_instance: 0,
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: 0x0000_1808,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok != 0 {
+        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let path = String::from_utf16_lossy(&file_buf[..len]);
+        if !path.is_empty() {
+            return Some(path);
+        }
+    }
+    None
 }

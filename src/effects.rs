@@ -165,6 +165,7 @@ pub struct EffectsProcessor {
     temp_row: Vec<u8>,
     captured_bg: Option<Vec<u8>>,
     depth_mask: Option<Vec<u8>>,
+    mask_blur_tmp: Vec<u8>,
     custom_bg_rgba: Option<Vec<u8>>,
     studio_blue_bg: Vec<u8>,
     warm_study_bg: Vec<u8>,
@@ -174,22 +175,33 @@ impl EffectsProcessor {
     /// 建立新的特效處理器並預留 640x480 RGBA8 暫存空間與內建虛擬背景
     pub fn new() -> Self {
         let len = VCAM_WIDTH * VCAM_HEIGHT * 4;
+        let mask_len = VCAM_WIDTH * VCAM_HEIGHT;
         Self {
             scratch: vec![0u8; len],
             temp_row: vec![0u8; len],
             captured_bg: None,
             depth_mask: None,
+            mask_blur_tmp: vec![0u8; mask_len],
             custom_bg_rgba: None,
             studio_blue_bg: generate_gradient_bg([14, 28, 56], [28, 86, 148], true),
             warm_study_bg: generate_gradient_bg([46, 32, 24], [116, 78, 48], false),
         }
     }
 
-    /// 更新最新一幀 Kinect 硬體深度＋玩家對齊遮罩（640x480，0=背景, 255=前景）
+    /// 更新最新一幀前景去背遮罩（640x480，0=背景, 255=前景），並套用自適應時間平滑 (EMA) 消除邊緣閃爍
     pub fn set_depth_mask(&mut self, mask: &[u8]) {
         if mask.len() == VCAM_WIDTH * VCAM_HEIGHT {
             match self.depth_mask.as_mut() {
-                Some(buf) => buf.copy_from_slice(mask),
+                Some(buf) => {
+                    for (prev, &curr) in buf.iter_mut().zip(mask.iter()) {
+                        let diff = (*prev as i32 - curr as i32).abs();
+                        // 動作幅度大時快速跟隨，靜止邊緣時加強平滑抑制抖動
+                        let alpha = if diff > 45 { 0.65 } else { 0.35 };
+                        *prev = (*prev as f32 * (1.0 - alpha) + curr as f32 * alpha)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                }
                 None => self.depth_mask = Some(mask.to_vec()),
             }
         }
@@ -332,24 +344,38 @@ impl EffectsProcessor {
             let mask = self.depth_mask.as_ref().unwrap();
             let w = VCAM_WIDTH;
             let h = VCAM_HEIGHT;
-            // 對硬體遮罩做輕量 3x3 盒狀平均羽化，讓人物邊緣更自然不生硬
+            const R: usize = 3;
+
+            // 1. 水平方向 7 像素平均模糊至 mask_blur_tmp
             for y in 0..h {
-                let y0 = y.saturating_sub(1);
-                let y1 = (y + 1).min(h - 1);
+                let row = y * w;
                 for x in 0..w {
-                    let x0 = x.saturating_sub(1);
-                    let x1 = (x + 1).min(w - 1);
+                    let x0 = x.saturating_sub(R);
+                    let x1 = (x + R).min(w - 1);
                     let mut sum = 0u32;
-                    let mut cnt = 0u32;
-                    for yy in y0..=y1 {
-                        for xx in x0..=x1 {
-                            sum += mask[yy * w + xx] as u32;
-                            cnt += 1;
-                        }
+                    for xx in x0..=x1 {
+                        sum += mask[row + xx] as u32;
                     }
-                    let fg_alpha = (sum as f32 / (cnt as f32 * 255.0)).clamp(0.0, 1.0);
+                    self.mask_blur_tmp[row + x] = (sum / (x1 - x0 + 1) as u32) as u8;
+                }
+            }
+
+            // 2. 垂直方向 7 像素平均模糊至 mask_blur_out，並套用去光暈對比曲線混合
+            for y in 0..h {
+                let y0 = y.saturating_sub(R);
+                let y1 = (y + R).min(h - 1);
+                let cnt = (y1 - y0 + 1) as u32;
+                let row = y * w;
+                for x in 0..w {
+                    let mut sum = 0u32;
+                    for yy in y0..=y1 {
+                        sum += self.mask_blur_tmp[yy * w + x] as u32;
+                    }
+                    let blurred = (sum / cnt) as f32 / 255.0;
+                    // 裁剪外圍微弱光暈 (< 14%)，保留 7x7 柔和邊緣過渡
+                    let fg_alpha = ((blurred - 0.14) / 0.76).clamp(0.0, 1.0);
                     if fg_alpha < 0.99 {
-                        let p = (y * w + x) * 4;
+                        let p = (row + x) * 4;
                         let bg_alpha = 1.0 - fg_alpha;
                         rgba[p] = (rgba[p] as f32 * fg_alpha + self.temp_row[p] as f32 * bg_alpha)
                             .clamp(0.0, 255.0) as u8;

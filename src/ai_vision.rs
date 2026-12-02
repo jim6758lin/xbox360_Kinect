@@ -142,8 +142,9 @@ impl AiVisionEngine {
             } else {
                 v
             };
-            // 柔和門檻對比增強，減少背景微弱雜訊同時保留邊緣半透明過渡
-            *dst = ((prob - 0.35) / 0.35).clamp(0.0, 1.0);
+            // 使用 smoothstep 曲線增強前背景對比，減少髮絲與背景雜訊滲透
+            let t = ((prob - 0.38) / 0.38).clamp(0.0, 1.0);
+            *dst = t * t * (3.0 - 2.0 * t);
         }
 
         out_mask.resize(VCAM_WIDTH * VCAM_HEIGHT, 0);
