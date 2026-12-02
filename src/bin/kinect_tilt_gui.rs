@@ -681,7 +681,7 @@ fn spawn_capture_worker(
                     }
                     WorkerCommand::LoadCustomBg(path_str) => {
                         let status = match processor.load_custom_background(Path::new(&path_str)) {
-                            Ok(()) => "已成功載入自訂背景圖片！".to_string(),
+                            Ok(()) => "已成功載入自訂背景（圖片 / MP4 影片）！".to_string(),
                             Err(e) => e,
                         };
                         if let Ok(mut st) = shared.lock() {
@@ -2284,7 +2284,7 @@ impl KinectTiltApp {
                         let resp = ui.add_sized(
                             [150.0, 24.0],
                             egui::TextEdit::singleline(&mut self.config.effects.custom_bg_path)
-                                .hint_text("選擇或輸入圖片路徑..."),
+                                .hint_text("選擇圖片或 MP4 影片..."),
                         );
                         if resp.lost_focus() {
                             save_config(&self.config);
@@ -3013,10 +3013,10 @@ fn pick_background_image_dialog() -> Option<String> {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
     }
 
-    let filter: Vec<u16> = "圖片檔案 (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0所有檔案 (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "圖片或影片 (*.png;*.jpg;*.bmp;*.mp4;*.mov;*.wmv)\0*.png;*.jpg;*.jpeg;*.bmp;*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv\0所有檔案 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "選擇自訂虛擬背景圖片\0".encode_utf16().collect();
+    let title: Vec<u16> = "選擇自訂虛擬背景圖片或 MP4 影片\0".encode_utf16().collect();
     let mut file_buf = vec![0u16; 1024];
 
     // OFN_PATHMUSTEXIST (0x0800) | OFN_FILEMUSTEXIST (0x1000) | OFN_NOCHANGEDIR (0x0008)

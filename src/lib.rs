@@ -7,4 +7,5 @@ pub mod gestures;
 pub mod kinect;
 pub mod tray;
 pub mod vcam;
+pub mod video_bg;
 pub mod webcam;

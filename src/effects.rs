@@ -8,6 +8,7 @@
 //! 4. 即時色彩調校（亮度、對比、飽和度、色溫）
 //! 5. 六大風格濾鏡（電影暖色、黑白、復古底片、像素風、手繪素描、賽博龐克）
 
+use crate::video_bg::{VideoBackgroundPlayer, is_video_extension};
 use kinect_vcam_ipc::{VCAM_HEIGHT, VCAM_WIDTH};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -69,7 +70,7 @@ impl VirtualBgMode {
             (VirtualBgMode::BokehBlur, "背景虛化"),
             (VirtualBgMode::StudioBlue, "科技藍工作室"),
             (VirtualBgMode::WarmStudy, "暖色書房"),
-            (VirtualBgMode::CustomImage, "自訂背景圖片"),
+            (VirtualBgMode::CustomImage, "自訂圖片 / MP4 影片"),
         ]
     }
 }
@@ -167,6 +168,7 @@ pub struct EffectsProcessor {
     depth_mask: Option<Vec<u8>>,
     mask_blur_tmp: Vec<u8>,
     custom_bg_rgba: Option<Vec<u8>>,
+    video_bg: Option<VideoBackgroundPlayer>,
     studio_blue_bg: Vec<u8>,
     warm_study_bg: Vec<u8>,
 }
@@ -183,6 +185,7 @@ impl EffectsProcessor {
             depth_mask: None,
             mask_blur_tmp: vec![0u8; mask_len],
             custom_bg_rgba: None,
+            video_bg: None,
             studio_blue_bg: generate_gradient_bg([14, 28, 56], [28, 86, 148], true),
             warm_study_bg: generate_gradient_bg([46, 32, 24], [116, 78, 48], false),
         }
@@ -229,8 +232,17 @@ impl EffectsProcessor {
         self.captured_bg.is_some()
     }
 
-    /// 載入並縮放自訂背景圖片（支援 PNG / JPG / BMP）為 640x480 RGBA8
+    /// 載入並縮放自訂背景圖片（PNG/JPG/BMP）或動態循環影片（MP4/MOV/WMV/AVI）為 640x480 RGBA8
     pub fn load_custom_background(&mut self, path: &Path) -> Result<(), String> {
+        if is_video_extension(path) {
+            let mut first_frame = Vec::new();
+            let player = VideoBackgroundPlayer::open(path, &mut first_frame)?;
+            self.video_bg = Some(player);
+            self.custom_bg_rgba = Some(first_frame);
+            return Ok(());
+        }
+
+        self.video_bg = None;
         let img = image::open(path)
             .map_err(|e| format!("無法載入背景圖片 {}：{}", path.display(), e))?;
         let resized = img.resize_to_fill(
@@ -332,6 +344,11 @@ impl EffectsProcessor {
                 self.temp_row.copy_from_slice(&self.warm_study_bg);
             }
             VirtualBgMode::CustomImage => {
+                if let (Some(vbg), Some(custom)) =
+                    (self.video_bg.as_mut(), self.custom_bg_rgba.as_mut())
+                {
+                    vbg.advance_if_due(custom);
+                }
                 if let Some(custom) = self.custom_bg_rgba.as_ref() {
                     self.temp_row.copy_from_slice(custom);
                 } else {
