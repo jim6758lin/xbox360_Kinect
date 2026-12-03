@@ -605,6 +605,7 @@ fn spawn_capture_worker(
         let mut depth_mask_buf: Vec<u8> = vec![0u8; COLOR_WIDTH * COLOR_HEIGHT];
         let mut ai_engine = AiVisionEngine::load_default();
         let mut latest_ai_skeleton: Option<SkeletonSnapshot> = None;
+        let mut latest_kinect_avatar_pose = AvatarPoseInput::default();
         let mut verified_left_palm: Option<(f32, f32)> = None;
         let mut verified_right_palm: Option<(f32, f32)> = None;
         let mut last_verified_left_at = Instant::now() - Duration::from_secs(5);
@@ -971,11 +972,7 @@ fn spawn_capture_worker(
 
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
                     if is_webcam {
-                        let need_pose = gestures.enabled
-                            || (avatar.enabled
-                                && (avatar.head_mask != HeadMaskKind::None
-                                    || avatar.full_body_avatar != FullBodyAvatarKind::None
-                                    || avatar.outfit != OutfitOverlayKind::None));
+                        let need_pose = gestures.enabled || avatar.enabled;
                         if need_pose && ai_engine.has_pose() {
                             let mirror = mirror_flag.load(Ordering::Relaxed);
                             latest_ai_skeleton = ai_engine.estimate_skeleton(&local_rgba, mirror);
@@ -1067,11 +1064,8 @@ fn spawn_capture_worker(
                             // 直接採用逐關節獨立追蹤的 2D 骨架（即使單手未入鏡，頭部/肩膀/另一手仍即時跟隨動作）
                             ai_engine.latest_avatar_pose()
                         } else {
-                            AvatarPoseInput {
-                                head_px: Some((latest_head_x, 210.0)),
-                                shoulder_width_px: 140.0,
-                                ..Default::default()
-                            }
+                            // Kinect 硬體模式亦採用全域逐關節 2D 投影座標
+                            latest_kinect_avatar_pose
                         };
                         let hand_gest = latest_hand_analysis.as_ref().map(|h| h.gesture_name);
                         let bg_ref = if effects.virtual_bg == VirtualBgMode::BokehBlur {
@@ -1229,6 +1223,30 @@ fn spawn_capture_worker(
                 // 1. 處理手勢與自訂姿勢識別，並更新右手/頭部螢幕投影座標
                 if let Some(skel) = skel_opt.as_ref() {
                     let mirror = mirror_flag.load(Ordering::Relaxed);
+                    let hp = project_joint_to_color_px(skel.head, mirror);
+                    let sc = project_joint_to_color_px(skel.shoulder_center, mirror);
+                    let sl = project_joint_to_color_px(skel.shoulder_left, mirror);
+                    let sr = project_joint_to_color_px(skel.shoulder_right, mirror);
+                    let el = project_joint_to_color_px(skel.elbow_left, mirror);
+                    let er = project_joint_to_color_px(skel.elbow_right, mirror);
+                    let hl = project_joint_to_color_px(skel.hand_left, mirror);
+                    let hr = project_joint_to_color_px(skel.hand_right, mirror);
+                    let sw = match (sl, sr) {
+                        (Some(l), Some(r)) => ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt(),
+                        _ => 140.0,
+                    };
+                    latest_kinect_avatar_pose = AvatarPoseInput {
+                        head_px: hp,
+                        shoulder_center_px: sc,
+                        shoulder_left_px: sl,
+                        shoulder_right_px: sr,
+                        elbow_left_px: el,
+                        elbow_right_px: er,
+                        hand_left_px: hl,
+                        hand_right_px: hr,
+                        hip_center_px: None,
+                        shoulder_width_px: sw,
+                    };
                     latest_arm_pose = Some(classify_arm_poses(skel));
                     update_skeleton_tracking_and_triggers(
                         skel,
