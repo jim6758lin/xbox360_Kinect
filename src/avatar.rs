@@ -179,6 +179,8 @@ pub struct AvatarSettings {
     pub custom_head_png: String,
     pub vrm_model_path: String,
     pub head_scale: f32,
+    pub head_y_offset: f32,
+    pub outfit_scale: f32,
     pub enable_clones: bool,
 }
 
@@ -193,6 +195,8 @@ impl Default for AvatarSettings {
             custom_head_png: String::new(),
             vrm_model_path: String::new(),
             head_scale: 1.0,
+            head_y_offset: 0.0,
+            outfit_scale: 1.0,
             enable_clones: false,
         }
     }
@@ -435,11 +439,20 @@ impl AvatarProcessor {
             }
         } else {
             // 2. 若同時選用「動態頭套」與「AR 虛擬換裝 / 配件」，聯動隱藏真人本體，僅以背景＋模擬替身合成
+            let outfit_pose = if settings.outfit != OutfitOverlayKind::None || combo_virtual_avatar
+            {
+                scale_outfit_pose(
+                    self.resolve_pose_with_fallback(self.smooth_pose),
+                    settings.outfit_scale,
+                )
+            } else {
+                self.smooth_pose
+            };
+
             if combo_virtual_avatar {
                 replace_entire_frame_with_bg(rgba, bg_rgba);
                 self.src_copy.copy_from_slice(rgba);
-                let effective_pose = self.resolve_pose_with_fallback(self.smooth_pose);
-                draw_simulated_combo_body_base(rgba, &effective_pose);
+                draw_simulated_combo_body_base(rgba, &outfit_pose);
                 self.has_avatar_fg_mask = true;
             } else {
                 self.has_avatar_fg_mask = false;
@@ -464,25 +477,24 @@ impl AvatarProcessor {
                 }
             }
 
-            // 3. 套用「AR 虛擬換裝／配件」（使用平滑骨架即時跟隨雙臂與軀幹動作）
+            // 3. 套用「AR 虛擬換裝／配件」（使用縮放後平滑骨架即時跟隨雙臂與軀幹動作）
             if settings.outfit != OutfitOverlayKind::None {
-                let effective_pose = self.resolve_pose_with_fallback(self.smooth_pose);
                 match settings.outfit {
                     OutfitOverlayKind::None => {}
                     OutfitOverlayKind::MaleOutfit => {
-                        draw_outfit_male_rig(rgba, &effective_pose);
+                        draw_outfit_male_rig(rgba, &outfit_pose);
                     }
                     OutfitOverlayKind::FemaleOutfit => {
-                        draw_outfit_female_rig(rgba, &effective_pose);
+                        draw_outfit_female_rig(rgba, &outfit_pose);
                     }
                     OutfitOverlayKind::BusinessSuit => {
-                        draw_outfit_business_suit(rgba, &effective_pose);
+                        draw_outfit_business_suit(rgba, &outfit_pose);
                     }
                     OutfitOverlayKind::AngelWings => {
-                        draw_outfit_angel_wings(rgba, &effective_pose, elapsed);
+                        draw_outfit_angel_wings(rgba, &outfit_pose, elapsed);
                     }
                     OutfitOverlayKind::HeroCape => {
-                        draw_outfit_hero_cape(rgba, &effective_pose, elapsed);
+                        draw_outfit_hero_cape(rgba, &outfit_pose, elapsed);
                     }
                 }
             }
@@ -499,7 +511,7 @@ impl AvatarProcessor {
                     base_y + nod
                 } else {
                     raw_hy + radius * 0.35
-                };
+                } + settings.head_y_offset.clamp(-120.0, 120.0);
 
                 match settings.head_mask {
                     HeadMaskKind::None => {}
@@ -1627,6 +1639,28 @@ fn draw_oriented_glove(
         let guard_p = (hand.0 + ux * size * 0.12, hand.1 + uy * size * 0.12);
         draw_filled_circle(rgba, guard_p.0, guard_p.1, size * 0.16, [68, 74, 82], 1.0);
     }
+}
+
+/// 依使用者設定的 `outfit_scale` 以肩膀中心為基準縮放 AR 服裝／配件骨架尺寸
+fn scale_outfit_pose(mut pose: AvatarPoseInput, outfit_scale: f32) -> AvatarPoseInput {
+    let s = outfit_scale.clamp(0.6, 1.8);
+    if (s - 1.0).abs() < 0.001 {
+        return pose;
+    }
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 225.0));
+    let scale_pt = |pt: Option<(f32, f32)>| -> Option<(f32, f32)> {
+        pt.map(|(x, y)| (sc.0 + (x - sc.0) * s, sc.1 + (y - sc.1) * s))
+    };
+    pose.head_px = scale_pt(pose.head_px);
+    pose.shoulder_left_px = scale_pt(pose.shoulder_left_px);
+    pose.shoulder_right_px = scale_pt(pose.shoulder_right_px);
+    pose.elbow_left_px = scale_pt(pose.elbow_left_px);
+    pose.elbow_right_px = scale_pt(pose.elbow_right_px);
+    pose.hand_left_px = scale_pt(pose.hand_left_px);
+    pose.hand_right_px = scale_pt(pose.hand_right_px);
+    pose.hip_center_px = scale_pt(pose.hip_center_px);
+    pose.shoulder_width_px *= s;
+    pose
 }
 
 /// 在「動態頭套＋AR 換裝」聯動模式下繪製模擬頸部與簡約軀幹／手臂底座，避免頭套與翅膀／配件懸空

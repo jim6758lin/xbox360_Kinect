@@ -4067,6 +4067,22 @@ impl KinectTiltApp {
                             changed = true;
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Y 軸微調：");
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.config.avatar.head_y_offset,
+                                    -120.0..=120.0,
+                                )
+                                .step_by(2.0)
+                                .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
 
                     if self.config.avatar.head_mask == HeadMaskKind::CustomPng {
                         ui.add_space(4.0);
@@ -4215,6 +4231,19 @@ impl KinectTiltApp {
                                     }
                                 }
                             });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("服裝大小：");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.config.avatar.outfit_scale, 0.6..=1.8)
+                                    .step_by(0.05)
+                                    .suffix("x"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     });
                     ui.add_space(4.0);
                     let combo_active = self.config.avatar.head_mask != HeadMaskKind::None
