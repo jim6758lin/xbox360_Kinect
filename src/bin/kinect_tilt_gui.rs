@@ -3154,14 +3154,12 @@ impl KinectTiltApp {
                                 )
                             };
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(label).size(12.0));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("🗑").clicked() {
-                                            del_grid_idx = Some(idx);
-                                        }
-                                    },
+                                if ui.small_button("🗑 刪除").clicked() {
+                                    del_grid_idx = Some(idx);
+                                }
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(label).size(12.0))
+                                        .wrap(),
                                 );
                             });
                         }
