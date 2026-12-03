@@ -38,6 +38,8 @@ pub struct HandAnalysis {
     pub thumb_index_gap_ratio: f32,
     /// 判斷出的靜態手指手勢名稱
     pub gesture_name: &'static str,
+    /// 實際手掌／拳頭中心（中指根部關鍵點 9）於 640×480 畫面中的像素座標
+    pub palm_center_px: (f32, f32),
 }
 
 /// 雙手／手臂即時姿勢分析結果（高舉、90°、小於45°、碰頭與關節角度／距離）
@@ -436,7 +438,7 @@ impl AiVisionEngine {
             return None;
         }
         let confidence = conf_raw[0];
-        if confidence < 0.45 {
+        if confidence < 0.50 {
             return None;
         }
 
@@ -482,6 +484,11 @@ impl AiVisionEngine {
             thumb_down,
         );
 
+        let palm_center_px = (
+            (x0 + mid_mcp[0] * px_scale).clamp(0.0, VCAM_WIDTH as f32 - 1.0),
+            (y0 + mid_mcp[1] * px_scale).clamp(0.0, VCAM_HEIGHT as f32 - 1.0),
+        );
+
         Some(HandAnalysis {
             confidence,
             finger_angles_deg,
@@ -489,6 +496,7 @@ impl AiVisionEngine {
             tip_to_wrist_px,
             thumb_index_gap_ratio,
             gesture_name,
+            palm_center_px,
         })
     }
 }

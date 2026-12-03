@@ -1484,16 +1484,20 @@ pub fn project_joint_to_color_px(joint: Vector4, mirror_horizontal: bool) -> Opt
     ))
 }
 
-/// 推算手掌／拳頭中心並投影至 640x480 畫面座標；若掌心不在畫面範圍內則回傳 `None`（避免手臂誤判格子）
+/// 推算手掌／拳頭中心並投影至 640x480 畫面座標；若掌心不在畫面範圍內或前臂過短則回傳 `None`（避免手臂誤判格子）
 pub fn project_palm_to_color_px(
     hand: Vector4,
     elbow: Vector4,
     mirror_horizontal: bool,
 ) -> Option<(f32, f32)> {
+    // 若手腕與手肘距離過近（遮擋或朝向鏡頭縮成一點），不進行不穩定的方向外推
+    if vec3_dist(hand, elbow) < 0.12 {
+        return None;
+    }
     let palm = Vector4 {
-        x: hand.x + (hand.x - elbow.x) * 0.22,
-        y: hand.y + (hand.y - elbow.y) * 0.22,
-        z: hand.z + (hand.z - elbow.z) * 0.22,
+        x: hand.x + (hand.x - elbow.x) * 0.28,
+        y: hand.y + (hand.y - elbow.y) * 0.28,
+        z: hand.z + (hand.z - elbow.z) * 0.28,
         w: 1.0,
     };
     if palm.z <= 0.25 {
@@ -1507,7 +1511,7 @@ pub fn project_palm_to_color_px(
     } else {
         raw_x
     };
-    if cx < 8.0 || cx > (VCAM_WIDTH as f32 - 8.0) || cy < 8.0 || cy > (VCAM_HEIGHT as f32 - 8.0) {
+    if cx < 20.0 || cx > (VCAM_WIDTH as f32 - 20.0) || cy < 20.0 || cy > (VCAM_HEIGHT as f32 - 20.0) {
         return None;
     }
     Some((cx, cy))
