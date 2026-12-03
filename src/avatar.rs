@@ -488,11 +488,18 @@ impl AvatarProcessor {
             }
         }
 
-        // 4. 若啟用「動態頭套／自訂 PNG 頭像」，直接對齊計算後的臉部幾何中心
+        // 4. 若啟用「動態頭套／自訂 PNG 頭像」，改由肩膀中心往上錨定呈現（避免位置過高）
         if settings.head_mask != HeadMaskKind::None {
-            if let Some((hx, hy)) = self.smooth_head {
+            if let Some((hx, raw_hy)) = self.smooth_head {
                 let radius = (self.smooth_shoulder_w * 0.48 * settings.head_scale.clamp(0.6, 1.8))
                     .clamp(32.0, 145.0);
+                let hy = if let Some((_, sy)) = self.smooth_pose.shoulder_center_px {
+                    let base_y = sy - radius * 0.92;
+                    let nod = ((raw_hy - (sy - radius * 1.10)) * 0.28).clamp(-14.0, 18.0);
+                    base_y + nod
+                } else {
+                    raw_hy + radius * 0.35
+                };
 
                 match settings.head_mask {
                     HeadMaskKind::None => {}
