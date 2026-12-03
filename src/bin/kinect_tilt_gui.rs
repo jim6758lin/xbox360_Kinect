@@ -24,7 +24,7 @@ use kinect_tilt::effects::{
 use kinect_tilt::gestures::{
     CustomPose, CustomSystemEvent, GestureAction, GestureRecognizer, GestureSettings,
     GridHandTarget, GridSecondaryHandTarget, GridZoneRule, ParticleKind, ParticleSystem,
-    SkeletonOverlayInput, extract_pose_feature, launch_custom_system_event,
+    SkeletonOverlayInput, extract_pose_feature, grid_cell_b_label, launch_custom_system_event,
     project_joint_to_color_px, project_palm_to_color_px, trigger_system_key_action,
 };
 use kinect_tilt::kinect::{
@@ -3643,9 +3643,14 @@ impl KinectTiltApp {
                         ui.horizontal(|ui| {
                             ui.label("格子(B)：");
                             egui::ComboBox::from_id_salt("grid_rule_cell_b")
-                                .width(54.0)
-                                .selected_text(format!("格 {}", self.new_grid_cell_b))
+                                .width(78.0)
+                                .selected_text(grid_cell_b_label(self.new_grid_cell_b))
                                 .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.new_grid_cell_b,
+                                        0,
+                                        "全部格子",
+                                    );
                                     for c in 1..=9u8 {
                                         ui.selectable_value(
                                             &mut self.new_grid_cell_b,
@@ -3744,10 +3749,10 @@ impl KinectTiltApp {
                         };
                         let rule_desc = if rule.use_and {
                             format!(
-                                "格{}({}) 且 格{}({})",
+                                "格{}({}) 且 {}({})",
                                 rule.cell,
                                 rule.hand.label(),
-                                rule.cell_b,
+                                grid_cell_b_label(rule.cell_b),
                                 rule.hand_b.label()
                             )
                         } else {
@@ -3782,10 +3787,10 @@ impl KinectTiltApp {
                             let action_lbl = rule.action.label_with_custom(&custom_events);
                             let label = if rule.use_and {
                                 format!(
-                                    "格{} · {} 且 格{} · {} [{}] → {}",
+                                    "格{} · {} 且 {} · {} [{}] → {}",
                                     rule.cell,
                                     rule.hand.label(),
-                                    rule.cell_b,
+                                    grid_cell_b_label(rule.cell_b),
                                     rule.hand_b.label(),
                                     timing_tag,
                                     action_lbl

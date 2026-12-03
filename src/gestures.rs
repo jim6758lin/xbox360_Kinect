@@ -207,6 +207,15 @@ fn default_grid_hold_secs() -> f32 {
     2.0
 }
 
+/// 九宮格副條件格子名稱（`0` 代表全部格子 1~9，`1..=9` 代表指定單格）
+pub fn grid_cell_b_label(cell_b: u8) -> String {
+    if cell_b == 0 {
+        "全部格子".to_string()
+    } else {
+        format!("格 {}", cell_b)
+    }
+}
+
 /// 九宮格位置觸發規則（指定格子 A＋手部 A，可選「即觸發」或「且」格子 B＋手部 B，可自訂停留秒數）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridZoneRule {
@@ -913,16 +922,28 @@ impl GestureRecognizer {
                     left_cell == Some(rule.cell) && right_cell == Some(rule.cell)
                 }
             };
-            // 若選擇「且」，則需同時符合第二條件（格子 B + 手部 B）
+            // 若選擇「且」，則需同時符合第二條件（格子 B + 手部 B；cell_b == 0 代表「全部格子」）
             let matched = if rule.use_and {
-                let matched_b = match rule.hand_b {
-                    GridSecondaryHandTarget::RightHand => right_cell == Some(rule.cell_b),
-                    GridSecondaryHandTarget::LeftHand => left_cell == Some(rule.cell_b),
-                    GridSecondaryHandTarget::EitherHand => {
-                        left_cell == Some(rule.cell_b) || right_cell == Some(rule.cell_b)
+                let matched_b = if rule.cell_b == 0 {
+                    match rule.hand_b {
+                        GridSecondaryHandTarget::RightHand => right_cell.is_some(),
+                        GridSecondaryHandTarget::LeftHand => left_cell.is_some(),
+                        GridSecondaryHandTarget::EitherHand => {
+                            left_cell.is_some() || right_cell.is_some()
+                        }
+                        GridSecondaryHandTarget::NoLeftHand => left_cell.is_none(),
+                        GridSecondaryHandTarget::NoRightHand => right_cell.is_none(),
                     }
-                    GridSecondaryHandTarget::NoLeftHand => left_cell != Some(rule.cell_b),
-                    GridSecondaryHandTarget::NoRightHand => right_cell != Some(rule.cell_b),
+                } else {
+                    match rule.hand_b {
+                        GridSecondaryHandTarget::RightHand => right_cell == Some(rule.cell_b),
+                        GridSecondaryHandTarget::LeftHand => left_cell == Some(rule.cell_b),
+                        GridSecondaryHandTarget::EitherHand => {
+                            left_cell == Some(rule.cell_b) || right_cell == Some(rule.cell_b)
+                        }
+                        GridSecondaryHandTarget::NoLeftHand => left_cell != Some(rule.cell_b),
+                        GridSecondaryHandTarget::NoRightHand => right_cell != Some(rule.cell_b),
+                    }
                 };
                 matched_a && matched_b
             } else {
@@ -940,10 +961,10 @@ impl GestureRecognizer {
             ) {
                 let desc = if rule.use_and {
                     format!(
-                        "九宮格{}({}) 且 九宮格{}({})",
+                        "九宮格{}({}) 且 {}({})",
                         rule.cell,
                         rule.hand.label(),
-                        rule.cell_b,
+                        grid_cell_b_label(rule.cell_b),
                         rule.hand_b.label()
                     )
                 } else {
