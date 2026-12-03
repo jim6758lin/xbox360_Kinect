@@ -573,6 +573,8 @@ fn spawn_capture_worker(
         let mut latest_ai_skeleton: Option<SkeletonSnapshot> = None;
         let mut verified_left_palm: Option<(f32, f32)> = None;
         let mut verified_right_palm: Option<(f32, f32)> = None;
+        let mut last_verified_left_at = Instant::now() - Duration::from_secs(5);
+        let mut last_verified_right_at = Instant::now() - Duration::from_secs(5);
 
         // 探索所有攝影機並自動連線第一個可用來源
         let sources = discover_sources(kinect_runtime.as_ref());
@@ -926,16 +928,31 @@ fn spawn_capture_worker(
                                     let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
                                     let le_px = project_joint_to_color_px(skel.elbow_left, mirror);
                                     if frame_seq_counter % 2 == 0 {
+                                        let now_hand = Instant::now();
                                         let right_ha = rh_px.and_then(|h| {
                                             ai_engine.analyze_hand_roi(&local_rgba, h, re_px)
                                         });
                                         let left_ha = lh_px.and_then(|h| {
                                             ai_engine.analyze_hand_roi(&local_rgba, h, le_px)
                                         });
-                                        verified_right_palm =
-                                            right_ha.as_ref().map(|ha| ha.palm_center_px);
-                                        verified_left_palm =
-                                            left_ha.as_ref().map(|ha| ha.palm_center_px);
+                                        if let Some(ha) = right_ha.as_ref() {
+                                            verified_right_palm = Some(ha.palm_center_px);
+                                            last_verified_right_at = now_hand;
+                                        } else if rh_px.is_none()
+                                            || now_hand.duration_since(last_verified_right_at)
+                                                > Duration::from_millis(350)
+                                        {
+                                            verified_right_palm = None;
+                                        }
+                                        if let Some(ha) = left_ha.as_ref() {
+                                            verified_left_palm = Some(ha.palm_center_px);
+                                            last_verified_left_at = now_hand;
+                                        } else if lh_px.is_none()
+                                            || now_hand.duration_since(last_verified_left_at)
+                                                > Duration::from_millis(350)
+                                        {
+                                            verified_left_palm = None;
+                                        }
                                         latest_hand_analysis = right_ha.or(left_ha);
                                     } else {
                                         if rh_px.is_none() {

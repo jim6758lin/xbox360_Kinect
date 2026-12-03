@@ -438,7 +438,7 @@ impl AiVisionEngine {
             return None;
         }
         let confidence = conf_raw[0];
-        if confidence < 0.50 {
+        if confidence < 0.30 {
             return None;
         }
 
