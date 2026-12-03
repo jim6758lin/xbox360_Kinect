@@ -40,9 +40,13 @@ Write-Host "正在暫停 FrameServer 以更新 DLL..." -ForegroundColor Cyan
 Stop-Service -Name "FrameServer" -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 600
 
-# 2. 建立跨 Session 共享資料夾並複製 DLL 至系統固定路徑
+# 2. 建立跨 Session 共享資料夾並複製 DLL 至系統固定路徑（若舊 DLL 被瀏覽器鎖住，先改名為 .old 再寫入新版）
 if (-not (Test-Path $sharedDir)) {
     New-Item -ItemType Directory -Path $sharedDir -Force | Out-Null
+}
+if (Test-Path $installedDll) {
+    Remove-Item "$installedDll.old" -Force -ErrorAction SilentlyContinue
+    Move-Item -Path $installedDll -Destination "$installedDll.old" -Force -ErrorAction SilentlyContinue
 }
 Copy-Item -Path $srcDll -Destination $installedDll -Force
 
@@ -62,6 +66,10 @@ $srcDShowDll = $dshowCandidates | Sort-Object { (Get-Item $_).LastWriteTime } -D
 $dshowExit = 0
 if ($srcDShowDll) {
     $installedDShowDll = Join-Path $sharedDir "kinect_dshow_source.dll"
+    if (Test-Path $installedDShowDll) {
+        Remove-Item "$installedDShowDll.old" -Force -ErrorAction SilentlyContinue
+        Move-Item -Path $installedDShowDll -Destination "$installedDShowDll.old" -Force -ErrorAction SilentlyContinue
+    }
     Copy-Item -Path $srcDShowDll -Destination $installedDShowDll -Force
     Write-Host "正在註冊 DirectShow 虛擬鏡頭 COM 元件：$installedDShowDll" -ForegroundColor Cyan
     $procDShow = Start-Process "regsvr32.exe" -ArgumentList "/s `"$installedDShowDll`"" -Wait -PassThru
