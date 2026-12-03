@@ -218,6 +218,8 @@ pub struct AvatarProcessor {
     start_time: Instant,
     last_tick: Instant,
     src_copy: Vec<u8>,
+    avatar_fg_mask: Vec<u8>,
+    has_avatar_fg_mask: bool,
     renderer_3d: Option<crate::avatar_3d::Avatar3DRenderer>,
     renderer_3d_failed: bool,
 }
@@ -239,8 +241,19 @@ impl AvatarProcessor {
             start_time: now,
             last_tick: now,
             src_copy: vec![0u8; VCAM_WIDTH * VCAM_HEIGHT * 4],
+            avatar_fg_mask: vec![0u8; VCAM_WIDTH * VCAM_HEIGHT],
+            has_avatar_fg_mask: false,
             renderer_3d: None,
             renderer_3d_failed: false,
+        }
+    }
+
+    /// 取得目前啟用全身虛擬角色時的輪廓遮罩（供火焰氣場等特效改為貼合虛擬角色輪廓）
+    pub fn active_silhouette_mask(&self) -> Option<&[u8]> {
+        if self.has_avatar_fg_mask {
+            Some(self.avatar_fg_mask.as_slice())
+        } else {
+            None
         }
     }
 
@@ -314,6 +327,7 @@ impl AvatarProcessor {
         settings: &AvatarSettings,
     ) {
         if !settings.enabled || rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
+            self.has_avatar_fg_mask = false;
             return;
         }
 
@@ -369,35 +383,62 @@ impl AvatarProcessor {
         if settings.full_body_avatar != FullBodyAvatarKind::None {
             replace_entire_frame_with_bg(rgba, bg_rgba);
             let effective_pose = self.resolve_pose_with_fallback(self.smooth_pose);
-            match settings.full_body_avatar {
-                FullBodyAvatarKind::None => {}
-                FullBodyAvatarKind::NeonCyber => {
-                    draw_full_body_neon_cyber(rgba, &effective_pose, elapsed, is_love, is_cool);
-                }
-                FullBodyAvatarKind::ChibiDoll => {
-                    draw_full_body_chibi(
-                        rgba,
-                        &effective_pose,
-                        self.ear_bob,
-                        is_love,
-                        is_cool,
-                        is_fist,
-                    );
-                }
-                FullBodyAvatarKind::VoxelBlock => {
-                    draw_full_body_voxel(rgba, &effective_pose, is_love, is_cool);
-                }
-                FullBodyAvatarKind::Model3D => {
-                    if let Ok(renderer) = self.ensure_3d_renderer() {
-                        if let Some(frame3d) =
-                            renderer.render_rgba(&effective_pose, hand_gesture, elapsed)
-                        {
-                            crate::avatar_3d::composite_3d_rgba_over_frame(rgba, frame3d);
-                        }
+            self.has_avatar_fg_mask = true;
+            if settings.full_body_avatar == FullBodyAvatarKind::Model3D {
+                self.avatar_fg_mask.fill(0);
+                if let Ok(renderer) = self.ensure_3d_renderer() {
+                    if let Some(frame3d) =
+                        renderer.render_rgba(&effective_pose, hand_gesture, elapsed)
+                    {
+                        crate::avatar_3d::composite_3d_rgba_over_frame(rgba, frame3d);
                     }
+                }
+                // 由已渲染的 3D 影格或與背景差異取得 3D 角色遮罩，避免借用衝突
+                if let Some(renderer) = self.renderer_3d.as_ref() {
+                    for (m, px) in self
+                        .avatar_fg_mask
+                        .iter_mut()
+                        .zip(renderer.last_frame_rgba().chunks_exact(4))
+                    {
+                        *m = px[3];
+                    }
+                }
+            } else {
+                // 2D/體素全身偶：先保留純背景快照，繪製後比對差異產生角色輪廓遮罩
+                self.src_copy.copy_from_slice(rgba);
+                match settings.full_body_avatar {
+                    FullBodyAvatarKind::None | FullBodyAvatarKind::Model3D => {}
+                    FullBodyAvatarKind::NeonCyber => {
+                        draw_full_body_neon_cyber(rgba, &effective_pose, elapsed, is_love, is_cool);
+                    }
+                    FullBodyAvatarKind::ChibiDoll => {
+                        draw_full_body_chibi(
+                            rgba,
+                            &effective_pose,
+                            self.ear_bob,
+                            is_love,
+                            is_cool,
+                            is_fist,
+                        );
+                    }
+                    FullBodyAvatarKind::VoxelBlock => {
+                        draw_full_body_voxel(rgba, &effective_pose, is_love, is_cool);
+                    }
+                }
+                for ((m, now_px), bg_px) in self
+                    .avatar_fg_mask
+                    .iter_mut()
+                    .zip(rgba.chunks_exact(4))
+                    .zip(self.src_copy.chunks_exact(4))
+                {
+                    let diff = (now_px[0] as i32 - bg_px[0] as i32).abs()
+                        + (now_px[1] as i32 - bg_px[1] as i32).abs()
+                        + (now_px[2] as i32 - bg_px[2] as i32).abs();
+                    *m = if diff > 14 { 255 } else { 0 };
                 }
             }
         } else {
+            self.has_avatar_fg_mask = false;
             // 2. 非全身替身模式時，套用「輪廓材質變身」與「影分身之術」
             if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
                 if settings.silhouette_material != SilhouetteMaterial::Normal {

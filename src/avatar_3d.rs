@@ -850,6 +850,11 @@ impl Avatar3DRenderer {
         Ok(format!("✓ 已載入 {}", self.model_summary()))
     }
 
+    /// 取得最近一次 3D 渲染出的 RGBA8 透明背景影格緩衝
+    pub fn last_frame_rgba(&self) -> &[u8] {
+        &self.frame_rgba
+    }
+
     /// 計算當幀骨骼姿態並透過 `wgpu` 離線渲染為 640×480 RGBA8 透明背景影像
     pub fn render_rgba(
         &mut self,

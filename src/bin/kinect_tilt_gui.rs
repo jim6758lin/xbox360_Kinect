@@ -1112,14 +1112,25 @@ fn spawn_capture_worker(
                         );
                     }
 
+                    // 若啟用全身虛擬角色，火焰氣場等輪廓特效改為貼合虛擬角色輪廓而非真人本體
+                    let effect_fg_mask = if avatar.enabled {
+                        avatar_processor.active_silhouette_mask().or_else(|| {
+                            if has_fg_mask {
+                                Some(depth_mask_buf.as_slice())
+                            } else {
+                                None
+                            }
+                        })
+                    } else if has_fg_mask {
+                        Some(depth_mask_buf.as_slice())
+                    } else {
+                        None
+                    };
+
                     particles.update_and_render(
                         &mut local_rgba,
                         skeleton_overlay,
-                        if has_fg_mask {
-                            Some(depth_mask_buf.as_slice())
-                        } else {
-                            None
-                        },
+                        effect_fg_mask,
                     );
 
                     if let Some(session) = vcam.as_ref() {
