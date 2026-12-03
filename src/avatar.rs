@@ -157,6 +157,7 @@ pub struct AvatarPoseInput {
     pub elbow_right_px: Option<(f32, f32)>,
     pub hand_left_px: Option<(f32, f32)>,
     pub hand_right_px: Option<(f32, f32)>,
+    pub hip_center_px: Option<(f32, f32)>,
     pub shoulder_width_px: f32,
 }
 
@@ -202,6 +203,7 @@ pub struct AvatarProcessor {
     custom_head_h: usize,
     clone_history: VecDeque<CloneSnapshot>,
     smooth_head: Option<(f32, f32)>,
+    smooth_pose: AvatarPoseInput,
     smooth_shoulder_w: f32,
     prev_head_y: f32,
     ear_bob: f32,
@@ -220,6 +222,7 @@ impl AvatarProcessor {
             custom_head_h: 0,
             clone_history: VecDeque::with_capacity(14),
             smooth_head: None,
+            smooth_pose: AvatarPoseInput::default(),
             smooth_shoulder_w: 140.0,
             prev_head_y: 180.0,
             ear_bob: 0.0,
@@ -229,12 +232,11 @@ impl AvatarProcessor {
         }
     }
 
-    /// 判斷目前設定是否需要前景去背遮罩（供背景執行緒決定是否執行 AI／深度分割）
+    /// 判斷目前設定是否需要前景去背遮罩（全身替身模式直接以背景整張覆蓋，不需去背遮罩也不會邊緣閃爍）
     pub fn needs_fg_mask(settings: &AvatarSettings) -> bool {
         settings.enabled
-            && (settings.silhouette_material != SilhouetteMaterial::Normal
-                || settings.full_body_avatar != FullBodyAvatarKind::None
-                || settings.enable_clones)
+            && settings.full_body_avatar == FullBodyAvatarKind::None
+            && (settings.silhouette_material != SilhouetteMaterial::Normal || settings.enable_clones)
     }
 
     /// 載入並縮放使用者自訂的頭像圖片（保留透明通道，限制最大邊長 180px 以確保即時效能）
@@ -276,11 +278,19 @@ impl AvatarProcessor {
         self.last_tick = now;
         let elapsed = now.duration_since(self.start_time).as_secs_f32();
 
-        // 平滑追蹤頭部位置與肩寬（讓頭套、AR 服裝與全身偶更穩定不抖動）
+        // 逐關節平滑追蹤，讓全身偶與頭套流暢跟隨動作而不閃爍
+        let ema_pt = |prev: Option<(f32, f32)>, cur: Option<(f32, f32)>| -> Option<(f32, f32)> {
+            match (prev, cur) {
+                (Some(p), Some(c)) => Some((p.0 * 0.40 + c.0 * 0.60, p.1 * 0.40 + c.1 * 0.60)),
+                (None, Some(c)) => Some(c),
+                (Some(p), None) => Some(p),
+                (None, None) => None,
+            }
+        };
         if let Some(hp) = pose.head_px {
             let prev = self.smooth_head.unwrap_or(hp);
-            let sx = prev.0 * 0.45 + hp.0 * 0.55;
-            let sy = prev.1 * 0.45 + hp.1 * 0.55;
+            let sx = prev.0 * 0.40 + hp.0 * 0.60;
+            let sy = prev.1 * 0.40 + hp.1 * 0.60;
             let vy = (sy - self.prev_head_y) / dt;
             self.prev_head_y = sy;
             self.smooth_head = Some((sx, sy));
@@ -289,18 +299,29 @@ impl AvatarProcessor {
             let target_bob = (-vy * 0.018).clamp(-16.0, 16.0);
             self.ear_bob = self.ear_bob * 0.72 + target_bob * 0.28;
         }
+        self.smooth_pose = AvatarPoseInput {
+            head_px: self.smooth_head,
+            shoulder_center_px: ema_pt(self.smooth_pose.shoulder_center_px, pose.shoulder_center_px),
+            shoulder_left_px: ema_pt(self.smooth_pose.shoulder_left_px, pose.shoulder_left_px),
+            shoulder_right_px: ema_pt(self.smooth_pose.shoulder_right_px, pose.shoulder_right_px),
+            elbow_left_px: ema_pt(self.smooth_pose.elbow_left_px, pose.elbow_left_px),
+            elbow_right_px: ema_pt(self.smooth_pose.elbow_right_px, pose.elbow_right_px),
+            hand_left_px: ema_pt(self.smooth_pose.hand_left_px, pose.hand_left_px),
+            hand_right_px: ema_pt(self.smooth_pose.hand_right_px, pose.hand_right_px),
+            hip_center_px: ema_pt(self.smooth_pose.hip_center_px, pose.hip_center_px),
+            shoulder_width_px: self.smooth_shoulder_w,
+        };
 
         let is_love = hand_gesture.is_some_and(|g| g.contains("愛") || g.contains("剪刀手"));
         let is_cool =
             hand_gesture.is_some_and(|g| g.contains("讚") || g.contains("搖滾") || g.contains("比 1"));
         let is_fist = hand_gesture.is_some_and(|g| g.contains("拳"));
 
-        // 1. 若啟用「全身虛擬角色替身」：先將真人本體從前景遮罩擦除，再繪製全身偶
+        // 1. 若啟用「全身虛擬角色替身」：直接以純淨背景（離席背景／虛擬背景）覆蓋整張畫面，
+        //    完全不出現真人本體與去背邊緣抖動，再由全身虛擬偶依骨架即時演出
         if settings.full_body_avatar != FullBodyAvatarKind::None {
-            if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
-                erase_foreground_with_bg(rgba, mask, bg_rgba);
-            }
-            let effective_pose = self.resolve_pose_with_fallback(pose);
+            replace_entire_frame_with_bg(rgba, bg_rgba);
+            let effective_pose = self.resolve_pose_with_fallback(self.smooth_pose);
             match settings.full_body_avatar {
                 FullBodyAvatarKind::None => {}
                 FullBodyAvatarKind::NeonCyber => {
@@ -359,13 +380,11 @@ impl AvatarProcessor {
             }
         }
 
-        // 4. 若啟用「動態頭套／自訂 PNG 頭像」，將中心下移覆蓋整張臉部而非只停在頭頂
+        // 4. 若啟用「動態頭套／自訂 PNG 頭像」，直接對齊計算後的臉部幾何中心
         if settings.head_mask != HeadMaskKind::None {
-            if let Some((hx, raw_hy)) = self.smooth_head {
+            if let Some((hx, hy)) = self.smooth_head {
                 let radius = (self.smooth_shoulder_w * 0.48 * settings.head_scale.clamp(0.6, 1.8))
                     .clamp(32.0, 145.0);
-                // 鼻樑關鍵點略高於臉部幾何中心，向下偏移 radius * 0.12 以完整包覆額頭到下巴
-                let hy = raw_hy + radius * 0.12;
 
                 match settings.head_mask {
                     HeadMaskKind::None => {}
@@ -449,6 +468,7 @@ impl AvatarProcessor {
             elbow_right_px: Some(er),
             hand_left_px: Some(hl),
             hand_right_px: Some(hr),
+            hip_center_px: pose.hip_center_px,
             shoulder_width_px: sw,
         }
     }
@@ -968,24 +988,26 @@ fn draw_custom_head_sprite(
     }
 }
 
-/// 抹除真人本體：優先以虛擬背景／空白參考背景覆蓋前景遮罩；若無背景則以深色舞台聚光底色替代
-fn erase_foreground_with_bg(rgba: &mut [u8], mask: &[u8], bg_rgba: Option<&[u8]>) {
-    let valid_bg = bg_rgba.filter(|b| b.len() == VCAM_WIDTH * VCAM_HEIGHT * 4);
-    for (i, &m) in mask.iter().enumerate() {
-        if m < 25 {
-            continue;
+/// 以純淨背景（離席背景圖或虛擬背景圖）直接替換整張畫面，徹底消除真人殘影與抖動
+fn replace_entire_frame_with_bg(rgba: &mut [u8], bg_rgba: Option<&[u8]>) {
+    if let Some(bg_buf) = bg_rgba.filter(|b| b.len() == VCAM_WIDTH * VCAM_HEIGHT * 4) {
+        rgba.copy_from_slice(bg_buf);
+    } else {
+        // 尚未設定背景時以乾淨的深色舞台漸層作為虛擬角色背景
+        for y in 0..VCAM_HEIGHT {
+            let t = y as f32 / VCAM_HEIGHT as f32;
+            let r = (14.0 + t * 14.0) as u8;
+            let g = (19.0 + t * 18.0) as u8;
+            let b = (30.0 + t * 26.0) as u8;
+            let row = y * VCAM_WIDTH * 4;
+            for x in 0..VCAM_WIDTH {
+                let p = row + x * 4;
+                rgba[p] = r;
+                rgba[p + 1] = g;
+                rgba[p + 2] = b;
+                rgba[p + 3] = 255;
+            }
         }
-        // 稍微擴大遮罩權重以確保真人邊緣完全消失不留殘影
-        let a = ((m as f32 / 255.0) * 1.18).clamp(0.0, 1.0);
-        let p = i * 4;
-        let (br, bg, bb) = if let Some(bg_buf) = valid_bg {
-            (bg_buf[p] as f32, bg_buf[p + 1] as f32, bg_buf[p + 2] as f32)
-        } else {
-            (18.0, 24.0, 36.0)
-        };
-        rgba[p] = (rgba[p] as f32 * (1.0 - a) + br * a) as u8;
-        rgba[p + 1] = (rgba[p + 1] as f32 * (1.0 - a) + bg * a) as u8;
-        rgba[p + 2] = (rgba[p + 2] as f32 * (1.0 - a) + bb * a) as u8;
     }
 }
 

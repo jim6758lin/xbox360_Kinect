@@ -6,6 +6,7 @@
 //! 2. **AI 骨架追蹤**（`movenet_lightning.onnx`）：將 17 個 2D 人體關鍵點換算為 `SkeletonSnapshot`，
 //!    無縫沿用 `gestures.rs` 內建動態手勢、發光長劍追蹤與自訂姿勢錄製功能。
 
+use crate::avatar::AvatarPoseInput;
 use crate::kinect::{SkeletonSnapshot, Vector4};
 use kinect_vcam_ipc::{VCAM_HEIGHT, VCAM_WIDTH};
 use ort::environment::Environment;
@@ -71,6 +72,7 @@ pub struct AiVisionEngine {
     hand_input_buf: Vec<f32>,
     seg_small_mask: Vec<f32>,
     last_head_box: Option<((f32, f32), f32)>,
+    last_avatar_pose: AvatarPoseInput,
 }
 
 impl AiVisionEngine {
@@ -133,12 +135,18 @@ impl AiVisionEngine {
             hand_input_buf: vec![0.0f32; HAND_H * HAND_W * 3],
             seg_small_mask: vec![0.0f32; seg_h * seg_w],
             last_head_box: None,
+            last_avatar_pose: AvatarPoseInput::default(),
         }
     }
 
     /// 取得最近一次 MoveNet 推論出的臉部中心與肩寬（不依賴手腕是否入鏡，供動態頭套精準定位）
     pub fn latest_head_box(&self) -> Option<((f32, f32), f32)> {
         self.last_head_box
+    }
+
+    /// 取得最近一次 MoveNet 逐關節獨立追蹤的 2D 虛擬角色骨架（即使單手未入鏡仍即時跟隨其餘關節）
+    pub fn latest_avatar_pose(&self) -> AvatarPoseInput {
+        self.last_avatar_pose
     }
 
     /// 是否已成功載入 AI 人像去背模型
@@ -328,26 +336,71 @@ impl AiVisionEngine {
         };
 
         let nose = kp(0);
+        let eye_l = kp(1);
+        let eye_r = kp(2);
+        let ear_l = kp(3);
+        let ear_r = kp(4);
         let sl = kp(idx_sl);
         let sr = kp(idx_sr);
         let el = kp(idx_el);
         let er = kp(idx_er);
         let wl = kp(idx_wl);
         let wr = kp(idx_wr);
+        let hip_l = kp(11);
+        let hip_r = kp(12);
 
-        // 先記錄臉部中心與肩寬（即使雙手放在桌面下方未入鏡，動態頭套仍能精準對齊臉部）
-        if nose.2 >= 0.22 {
-            let sw = if sl.2 >= 0.20 && sr.2 >= 0.20 {
-                ((sl.0 - sr.0).powi(2) + (sl.1 - sr.1).powi(2))
-                    .sqrt()
-                    .max(50.0)
-            } else {
-                140.0
-            };
-            self.last_head_box = Some(((nose.0, nose.1 + sw * 0.04), sw));
+        // 逐關節獨立擷取 2D 座標（不因單側手腕未入鏡而整組放棄，並以眼睛/耳朵/鼻樑幾何置中臉部）
+        let sw = if sl.2 >= 0.16 && sr.2 >= 0.16 {
+            ((sl.0 - sr.0).powi(2) + (sl.1 - sr.1).powi(2))
+                .sqrt()
+                .max(50.0)
         } else {
-            self.last_head_box = None;
-        }
+            140.0
+        };
+        let sc_px = if sl.2 >= 0.16 && sr.2 >= 0.16 {
+            Some(((sl.0 + sr.0) * 0.5, (sl.1 + sr.1) * 0.5))
+        } else {
+            None
+        };
+        let head_center_px = if nose.2 >= 0.18 {
+            // 若偵測到雙眼/雙耳與鼻樑，將中心落在鼻樑略下方（完整覆蓋額頭～下巴）
+            let base_y = if eye_l.2 >= 0.20 && eye_r.2 >= 0.20 {
+                let eye_y = (eye_l.1 + eye_r.1) * 0.5;
+                let eye_to_nose = (nose.1 - eye_y).max(6.0);
+                nose.1 + eye_to_nose * 0.45
+            } else if let Some(sc) = sc_px {
+                nose.1 + (sc.1 - nose.1).max(20.0) * 0.16
+            } else {
+                nose.1 + sw * 0.10
+            };
+            let base_x = if ear_l.2 >= 0.20 && ear_r.2 >= 0.20 {
+                nose.0 * 0.6 + ((ear_l.0 + ear_r.0) * 0.5) * 0.4
+            } else {
+                nose.0
+            };
+            Some((base_x, base_y))
+        } else {
+            None
+        };
+
+        self.last_head_box = head_center_px.map(|hp| (hp, sw));
+        let hip_center_px = if hip_l.2 >= 0.16 && hip_r.2 >= 0.16 {
+            Some(((hip_l.0 + hip_r.0) * 0.5, (hip_l.1 + hip_r.1) * 0.5))
+        } else {
+            None
+        };
+        self.last_avatar_pose = AvatarPoseInput {
+            head_px: head_center_px,
+            shoulder_center_px: sc_px,
+            shoulder_left_px: (sl.2 >= 0.16).then_some((sl.0, sl.1)),
+            shoulder_right_px: (sr.2 >= 0.16).then_some((sr.0, sr.1)),
+            elbow_left_px: (el.2 >= 0.16).then_some((el.0, el.1)),
+            elbow_right_px: (er.2 >= 0.16).then_some((er.0, er.1)),
+            hand_left_px: (wl.2 >= 0.16).then_some((wl.0, wl.1)),
+            hand_right_px: (wr.2 >= 0.16).then_some((wr.0, wr.1)),
+            hip_center_px,
+            shoulder_width_px: sw,
+        };
 
         if nose.2 < 0.22
             || sl.2 < 0.22

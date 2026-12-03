@@ -1063,45 +1063,9 @@ fn spawn_capture_worker(
 
                     // 套用「虛擬角色」引擎（輪廓材質變身、影分身、全身偶替身、AR 換裝與動態頭套）
                     if avatar.enabled {
-                        let mirror_now = mirror_flag.load(Ordering::Relaxed);
-                        let avatar_skel = if is_webcam {
-                            latest_ai_skeleton
-                        } else {
-                            None
-                        };
-                        let pose_input = if let Some(sk) = avatar_skel.as_ref() {
-                            let hp = project_joint_to_color_px(sk.head, mirror_now);
-                            let sc = project_joint_to_color_px(sk.shoulder_center, mirror_now);
-                            let sl = project_joint_to_color_px(sk.shoulder_left, mirror_now);
-                            let sr = project_joint_to_color_px(sk.shoulder_right, mirror_now);
-                            let el = project_joint_to_color_px(sk.elbow_left, mirror_now);
-                            let er = project_joint_to_color_px(sk.elbow_right, mirror_now);
-                            let hl = project_joint_to_color_px(sk.hand_left, mirror_now);
-                            let hr = project_joint_to_color_px(sk.hand_right, mirror_now);
-                            let sw = match (sl, sr) {
-                                (Some(l), Some(r)) => {
-                                    ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt()
-                                }
-                                _ => 140.0,
-                            };
-                            AvatarPoseInput {
-                                head_px: hp,
-                                shoulder_center_px: sc,
-                                shoulder_left_px: sl,
-                                shoulder_right_px: sr,
-                                elbow_left_px: el,
-                                elbow_right_px: er,
-                                hand_left_px: hl,
-                                hand_right_px: hr,
-                                shoulder_width_px: sw,
-                            }
-                        } else if let Some((hp, sw)) = ai_engine.latest_head_box() {
-                            // 雙手未入鏡時仍直接採用 MoveNet 臉部中心與肩寬，確保頭套準確套住臉部
-                            AvatarPoseInput {
-                                head_px: Some(hp),
-                                shoulder_width_px: sw,
-                                ..Default::default()
-                            }
+                        let pose_input = if is_webcam {
+                            // 直接採用逐關節獨立追蹤的 2D 骨架（即使單手未入鏡，頭部/肩膀/另一手仍即時跟隨動作）
+                            ai_engine.latest_avatar_pose()
                         } else {
                             AvatarPoseInput {
                                 head_px: Some((latest_head_x, 210.0)),
@@ -1110,7 +1074,11 @@ fn spawn_capture_worker(
                             }
                         };
                         let hand_gest = latest_hand_analysis.as_ref().map(|h| h.gesture_name);
-                        let bg_ref = processor.active_bg_rgba(effects.virtual_bg);
+                        let bg_ref = if effects.virtual_bg == VirtualBgMode::BokehBlur {
+                            processor.active_bg_rgba(VirtualBgMode::Off)
+                        } else {
+                            processor.active_bg_rgba(effects.virtual_bg)
+                        };
                         avatar_processor.apply_in_place(
                             &mut local_rgba,
                             if has_fg_mask {
