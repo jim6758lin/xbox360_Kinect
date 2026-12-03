@@ -18,9 +18,9 @@ use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
 };
 use kinect_tilt::gestures::{
-    CustomPose, GestureAction, GestureRecognizer, GestureSettings, ParticleKind, ParticleSystem,
-    SkeletonOverlayInput, extract_pose_feature, project_joint_to_color_px,
-    trigger_system_key_action,
+    CustomPose, GestureAction, GestureRecognizer, GestureSettings, GridHandTarget, GridZoneRule,
+    ParticleKind, ParticleSystem, SkeletonOverlayInput, extract_pose_feature,
+    project_joint_to_color_px, trigger_system_key_action,
 };
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
@@ -435,7 +435,8 @@ fn update_skeleton_tracking_and_triggers(
     };
 
     let (left_elbow_deg, right_elbow_deg) = compute_elbow_angles_deg(skel);
-    let triggered = recognizer.update(skel, gestures);
+    let mut triggered = recognizer.update(skel, gestures);
+    triggered.extend(recognizer.update_grid_rules(lh_px, rh_px, gestures));
     for (g_name, action) in triggered {
         match action {
             GestureAction::None => {}
@@ -1270,6 +1271,9 @@ struct KinectTiltApp {
     new_pose_name: String,
     new_pose_action: GestureAction,
     pose_record_deadline: Option<Instant>,
+    new_grid_cell: u8,
+    new_grid_hand: GridHandTarget,
+    new_grid_action: GestureAction,
     launch_on_startup: bool,
     autostart_status: String,
 }
@@ -1332,6 +1336,9 @@ impl KinectTiltApp {
             new_pose_name: "自訂手勢 1".to_string(),
             new_pose_action: GestureAction::VolumeUp,
             pose_record_deadline: None,
+            new_grid_cell: 1,
+            new_grid_hand: GridHandTarget::RightHand,
+            new_grid_action: GestureAction::Particles(ParticleKind::Heart),
             launch_on_startup,
             autostart_status: String::new(),
         }
@@ -2925,16 +2932,122 @@ impl KinectTiltApp {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button("💾 儲存目前手勢設定 (成為下次預設)")
+                            .button("💾 儲存目前手勢設定 (立即生效且為下次預設)")
                             .clicked()
                         {
                             gestures_changed = true;
                             if let Ok(mut st) = self.shared.lock() {
                                 st.last_gesture_event =
-                                    "✓ 已儲存所有手勢綁定為下次啟動預設值".to_string();
+                                    "✓ 已套用並儲存手勢設定（立即生效且為下次預設）".to_string();
                             }
                         }
                     });
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // --- 區塊 2.5：九宮格手部位置觸發設定（格子號碼＋左/右手＋對應特效） ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(skeleton_ready, |ui| {
+                    ui.strong(egui::RichText::new("九宮格位置觸發 (停留 2 秒觸發)").size(14.5));
+                    ui.label(
+                        egui::RichText::new("先選格子號碼 (1~9)，再選左／右手與對應特效（新增後立即生效）")
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("格子：");
+                        egui::ComboBox::from_id_salt("grid_rule_cell")
+                            .width(56.0)
+                            .selected_text(format!("格 {}", self.new_grid_cell))
+                            .show_ui(ui, |ui| {
+                                for c in 1..=9u8 {
+                                    ui.selectable_value(
+                                        &mut self.new_grid_cell,
+                                        c,
+                                        format!("格 {}", c),
+                                    );
+                                }
+                            });
+
+                        ui.label("手部：");
+                        egui::ComboBox::from_id_salt("grid_rule_hand")
+                            .width(86.0)
+                            .selected_text(self.new_grid_hand.label())
+                            .show_ui(ui, |ui| {
+                                for &(h, lbl) in GridHandTarget::all_with_labels() {
+                                    ui.selectable_value(&mut self.new_grid_hand, h, lbl);
+                                }
+                            });
+                    });
+
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "grid_rule_action",
+                        "對應特效：",
+                        &mut self.new_grid_action,
+                    );
+
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::Button::new("➕ 新增格子觸發規則（立即生效）"),
+                        )
+                        .clicked()
+                    {
+                        self.config.gestures.grid_rules.push(GridZoneRule {
+                            cell: self.new_grid_cell,
+                            hand: self.new_grid_hand,
+                            action: self.new_grid_action,
+                        });
+                        gestures_changed = true;
+                        if let Ok(mut st) = self.shared.lock() {
+                            st.last_gesture_event = format!(
+                                "✓ 已新增九宮格 {} ({}) → {}",
+                                self.new_grid_cell,
+                                self.new_grid_hand.label(),
+                                self.new_grid_action.label()
+                            );
+                        }
+                    }
+
+                    if !self.config.gestures.grid_rules.is_empty() {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        let mut del_grid_idx: Option<usize> = None;
+                        for (idx, rule) in self.config.gestures.grid_rules.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "格{} · {} → {}",
+                                        rule.cell,
+                                        rule.hand.label(),
+                                        rule.action.label()
+                                    ))
+                                    .size(12.0),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("🗑").clicked() {
+                                            del_grid_idx = Some(idx);
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        if let Some(idx) = del_grid_idx {
+                            self.config.gestures.grid_rules.remove(idx);
+                            gestures_changed = true;
+                        }
+                    }
                 });
             });
 

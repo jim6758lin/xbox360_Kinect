@@ -98,6 +98,43 @@ impl GestureAction {
     }
 }
 
+/// 指定九宮格觸發規則要偵測的手部
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GridHandTarget {
+    #[default]
+    RightHand,
+    LeftHand,
+    EitherHand,
+}
+
+impl GridHandTarget {
+    /// 回傳所有手部選項與中文標籤
+    pub fn all_with_labels() -> &'static [(GridHandTarget, &'static str)] {
+        &[
+            (GridHandTarget::RightHand, "右手"),
+            (GridHandTarget::LeftHand, "左手"),
+            (GridHandTarget::EitherHand, "左或右手"),
+        ]
+    }
+
+    /// 取得手部中文名稱
+    pub fn label(&self) -> &'static str {
+        match self {
+            GridHandTarget::RightHand => "右手",
+            GridHandTarget::LeftHand => "左手",
+            GridHandTarget::EitherHand => "左或右手",
+        }
+    }
+}
+
+/// 九宮格位置觸發規則（指定格子號碼＋左／右手＋對應特效，停留 2 秒觸發）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GridZoneRule {
+    pub cell: u8,
+    pub hand: GridHandTarget,
+    pub action: GestureAction,
+}
+
 /// 內建動態手勢綁定設定
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -116,6 +153,7 @@ pub struct GestureSettings {
     pub on_punch_right: GestureAction,
     pub on_punch_left: GestureAction,
     pub custom_poses: Vec<CustomPose>,
+    pub grid_rules: Vec<GridZoneRule>,
 }
 
 impl Default for GestureSettings {
@@ -134,6 +172,7 @@ impl Default for GestureSettings {
             on_punch_right: GestureAction::None,
             on_punch_left: GestureAction::None,
             custom_poses: Vec::new(),
+            grid_rules: Vec::new(),
         }
     }
 }
@@ -310,6 +349,11 @@ pub struct GestureRecognizer {
     // 自訂姿勢追蹤狀態（索引對應 GestureSettings::custom_poses）
     pose_hold_since: Vec<Option<Instant>>,
     pose_last_fired: Vec<Instant>,
+
+    // 九宮格手部位置觸發追蹤狀態（索引對應 GestureSettings::grid_rules）
+    grid_hold_since: Vec<Option<Instant>>,
+    grid_last_seen: Vec<Instant>,
+    grid_last_fired: Vec<Instant>,
 }
 
 /// 單手水平揮手追蹤狀態
@@ -404,6 +448,9 @@ impl GestureRecognizer {
             last_punch_left_at: past,
             pose_hold_since: Vec::new(),
             pose_last_fired: Vec::new(),
+            grid_hold_since: Vec::new(),
+            grid_last_seen: Vec::new(),
+            grid_last_fired: Vec::new(),
         }
     }
 
@@ -649,6 +696,64 @@ impl GestureRecognizer {
                 } else {
                     self.pose_hold_since[idx] = None;
                 }
+            }
+        }
+
+        fired
+    }
+
+    /// 根據左／右手在 640×480 畫面上的投影座標檢查九宮格觸發規則（停留 2 秒後觸發）
+    pub fn update_grid_rules(
+        &mut self,
+        left_px: Option<(f32, f32)>,
+        right_px: Option<(f32, f32)>,
+        settings: &GestureSettings,
+    ) -> Vec<(String, GestureAction)> {
+        let mut fired = Vec::new();
+        if !settings.enabled || settings.grid_rules.is_empty() {
+            return fired;
+        }
+
+        let now = Instant::now();
+        let len = settings.grid_rules.len();
+        if self.grid_hold_since.len() != len {
+            self.grid_hold_since.resize(len, None);
+            self.grid_last_seen.resize(len, now - Duration::from_secs(10));
+            self.grid_last_fired.resize(len, now - Duration::from_secs(10));
+        }
+
+        let to_cell = |px: (f32, f32)| -> u8 {
+            let col = ((px.0 / VCAM_WIDTH as f32) * 3.0).floor().clamp(0.0, 2.0) as u8;
+            let row = ((px.1 / VCAM_HEIGHT as f32) * 3.0).floor().clamp(0.0, 2.0) as u8;
+            row * 3 + col + 1
+        };
+        let left_cell = left_px.map(to_cell);
+        let right_cell = right_px.map(to_cell);
+
+        for (idx, rule) in settings.grid_rules.iter().enumerate() {
+            if rule.action == GestureAction::None {
+                continue;
+            }
+            let matched = match rule.hand {
+                GridHandTarget::RightHand => right_cell == Some(rule.cell),
+                GridHandTarget::LeftHand => left_cell == Some(rule.cell),
+                GridHandTarget::EitherHand => {
+                    left_cell == Some(rule.cell) || right_cell == Some(rule.cell)
+                }
+            };
+            if check_hold_with_grace(
+                matched,
+                &mut self.grid_hold_since[idx],
+                &mut self.grid_last_seen[idx],
+                &mut self.grid_last_fired[idx],
+                now,
+                Duration::from_millis(2000),
+                Duration::from_millis(3000),
+            ) {
+                fired.push((
+                    format!("九宮格{}({})", rule.cell, rule.hand.label()),
+                    rule.action,
+                ));
             }
         }
 
