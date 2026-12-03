@@ -1332,6 +1332,7 @@ struct KinectTiltApp {
     new_grid_use_and: bool,
     new_grid_cell_b: u8,
     new_grid_hand_b: GridSecondaryHandTarget,
+    new_grid_hold_secs: f32,
     new_grid_action: GestureAction,
     launch_on_startup: bool,
     autostart_status: String,
@@ -1402,6 +1403,7 @@ impl KinectTiltApp {
             new_grid_use_and: false,
             new_grid_cell_b: 9,
             new_grid_hand_b: GridSecondaryHandTarget::RightHand,
+            new_grid_hold_secs: 2.0,
             new_grid_action: GestureAction::Particles(ParticleKind::Heart),
             launch_on_startup,
             autostart_status: String::new(),
@@ -3241,10 +3243,10 @@ impl KinectTiltApp {
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.add_enabled_ui(skeleton_ready, |ui| {
-                    ui.strong(egui::RichText::new("九宮格位置觸發 (停留 2 秒觸發)").size(14.5));
+                    ui.strong(egui::RichText::new("九宮格位置觸發 (可自訂觸發秒數)").size(14.5));
                     ui.label(
                         egui::RichText::new(
-                            "選格子(A)與手部(A)，後方可選「即觸發」或「且」搭配格子(B)＋手部(B)",
+                            "選格子(A)與手部(A)，後方可選「即觸發」或「且」搭配格子(B)＋手部(B)，並設定觸發秒數",
                         )
                         .size(11.5)
                         .color(egui::Color32::from_rgb(148, 163, 184)),
@@ -3313,6 +3315,57 @@ impl KinectTiltApp {
                         });
                     }
 
+                    ui.horizontal(|ui| {
+                        ui.label("觸發時機：");
+                        let timing_lbl = if self.new_grid_hold_secs <= 0.01 {
+                            "一符合就觸發 (0秒)".to_string()
+                        } else {
+                            format!("維持 {:.1} 秒觸發", self.new_grid_hold_secs)
+                        };
+                        egui::ComboBox::from_id_salt("grid_rule_hold_preset")
+                            .width(142.0)
+                            .selected_text(timing_lbl)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.new_grid_hold_secs,
+                                    0.0,
+                                    "一符合就觸發 (0秒)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.new_grid_hold_secs,
+                                    0.5,
+                                    "維持 0.5 秒觸發",
+                                );
+                                ui.selectable_value(
+                                    &mut self.new_grid_hold_secs,
+                                    1.0,
+                                    "維持 1.0 秒觸發",
+                                );
+                                ui.selectable_value(
+                                    &mut self.new_grid_hold_secs,
+                                    2.0,
+                                    "維持 2.0 秒觸發",
+                                );
+                                ui.selectable_value(
+                                    &mut self.new_grid_hold_secs,
+                                    3.0,
+                                    "維持 3.0 秒觸發",
+                                );
+                                ui.selectable_value(
+                                    &mut self.new_grid_hold_secs,
+                                    5.0,
+                                    "維持 5.0 秒觸發",
+                                );
+                            });
+                        ui.add(
+                            egui::DragValue::new(&mut self.new_grid_hold_secs)
+                                .range(0.0..=30.0)
+                                .speed(0.1)
+                                .fixed_decimals(1)
+                                .suffix(" 秒"),
+                        );
+                    });
+
                     gestures_changed |= gesture_action_row(
                         ui,
                         "grid_rule_action",
@@ -3333,6 +3386,7 @@ impl KinectTiltApp {
                             use_and: self.new_grid_use_and,
                             cell_b: self.new_grid_cell_b,
                             hand_b: self.new_grid_hand_b,
+                            hold_secs: self.new_grid_hold_secs.clamp(0.0, 30.0),
                             action: self.new_grid_action,
                         };
                         let rule_desc = if rule.use_and {
@@ -3346,12 +3400,19 @@ impl KinectTiltApp {
                         } else {
                             format!("格{}({})", rule.cell, rule.hand.label())
                         };
+                        let timing_desc = if rule.hold_secs <= 0.01 {
+                            "立即觸發".to_string()
+                        } else {
+                            format!("維持{:.1}秒", rule.hold_secs)
+                        };
                         let action_lbl = rule.action.label();
                         self.config.gestures.grid_rules.push(rule);
                         gestures_changed = true;
                         if let Ok(mut st) = self.shared.lock() {
-                            st.last_gesture_event =
-                                format!("✓ 已新增九宮格 {} → {}", rule_desc, action_lbl);
+                            st.last_gesture_event = format!(
+                                "✓ 已新增九宮格 {} [{}] → {}",
+                                rule_desc, timing_desc, action_lbl
+                            );
                         }
                     }
 
@@ -3360,20 +3421,27 @@ impl KinectTiltApp {
                         ui.separator();
                         let mut del_grid_idx: Option<usize> = None;
                         for (idx, rule) in self.config.gestures.grid_rules.iter().enumerate() {
+                            let timing_tag = if rule.hold_secs <= 0.01 {
+                                "立即".to_string()
+                            } else {
+                                format!("維持{:.1}秒", rule.hold_secs)
+                            };
                             let label = if rule.use_and {
                                 format!(
-                                    "格{} · {} 且 格{} · {} → {}",
+                                    "格{} · {} 且 格{} · {} [{}] → {}",
                                     rule.cell,
                                     rule.hand.label(),
                                     rule.cell_b,
                                     rule.hand_b.label(),
+                                    timing_tag,
                                     rule.action.label()
                                 )
                             } else {
                                 format!(
-                                    "格{} · {} (即觸發) → {}",
+                                    "格{} · {} [{}] → {}",
                                     rule.cell,
                                     rule.hand.label(),
+                                    timing_tag,
                                     rule.action.label()
                                 )
                             };

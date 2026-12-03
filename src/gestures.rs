@@ -176,7 +176,12 @@ fn default_grid_cell_b() -> u8 {
     9
 }
 
-/// 九宮格位置觸發規則（指定格子 A＋手部 A，可選「即觸發」或「且」格子 B＋手部 B，停留 2 秒觸發）
+/// 預設九宮格停留秒數（供舊設定檔反序列化向下相容）
+fn default_grid_hold_secs() -> f32 {
+    2.0
+}
+
+/// 九宮格位置觸發規則（指定格子 A＋手部 A，可選「即觸發」或「且」格子 B＋手部 B，可自訂停留秒數）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridZoneRule {
     pub cell: u8,
@@ -187,6 +192,8 @@ pub struct GridZoneRule {
     pub cell_b: u8,
     #[serde(default)]
     pub hand_b: GridSecondaryHandTarget,
+    #[serde(default = "default_grid_hold_secs")]
+    pub hold_secs: f32,
     pub action: GestureAction,
 }
 
@@ -815,13 +822,14 @@ impl GestureRecognizer {
             } else {
                 matched_a
             };
+            let hold_dur = Duration::from_secs_f32(rule.hold_secs.clamp(0.0, 30.0));
             if check_hold_with_grace(
                 matched,
                 &mut self.grid_hold_since[idx],
                 &mut self.grid_last_seen[idx],
                 &mut self.grid_last_fired[idx],
                 now,
-                Duration::from_millis(2000),
+                hold_dur,
                 Duration::from_millis(3000),
             ) {
                 let desc = if rule.use_and {
