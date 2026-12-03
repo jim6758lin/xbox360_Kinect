@@ -14,6 +14,9 @@ use kinect_tilt::ai_vision::{
     AiVisionEngine, ArmPoseAnalysis, HandAnalysis, classify_arm_poses, compute_elbow_angles_deg,
 };
 use kinect_tilt::autostart::{is_autostart_enabled, set_autostart_enabled};
+use kinect_tilt::avatar::{
+    AvatarProcessor, AvatarSettings, HeadMaskKind, SilhouetteMaterial,
+};
 use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
 };
@@ -53,6 +56,7 @@ enum ControlTab {
     Camera,
     Effects,
     Gestures,
+    Avatar,
 }
 
 /// 攝影機視訊來源選項
@@ -99,6 +103,7 @@ struct AppConfig {
     presets: Vec<AnglePreset>,
     effects: EffectSettings,
     gestures: GestureSettings,
+    avatar: AvatarSettings,
 }
 
 impl Default for AppConfig {
@@ -126,6 +131,7 @@ impl Default for AppConfig {
             ],
             effects: EffectSettings::default(),
             gestures: GestureSettings::default(),
+            avatar: AvatarSettings::default(),
         }
     }
 }
@@ -165,6 +171,8 @@ enum WorkerCommand {
     SetAutoTilt(bool),
     UpdateEffects(EffectSettings),
     UpdateGestures(GestureSettings),
+    UpdateAvatar(AvatarSettings),
+    LoadCustomAvatarHead(String),
     SpawnParticles(ParticleKind),
     TriggerLightning,
     TriggerSword,
@@ -191,6 +199,7 @@ struct SharedState {
     vcam_message: String,
     has_captured_bg: bool,
     bg_load_status: String,
+    avatar_status: String,
     has_ai_seg: bool,
     has_ai_pose: bool,
     head_offset_deg: Option<f32>,
@@ -238,6 +247,7 @@ impl Default for SharedState {
             vcam_message: "尚未啟動虛擬鏡頭輸出".to_string(),
             has_captured_bg: false,
             bg_load_status: String::new(),
+            avatar_status: String::new(),
             has_ai_seg: false,
             has_ai_pose: false,
             head_offset_deg: None,
@@ -542,6 +552,7 @@ fn spawn_capture_worker(
     mirror_flag: Arc<AtomicBool>,
     initial_effects: EffectSettings,
     initial_gestures: GestureSettings,
+    initial_avatar: AvatarSettings,
     auto_start_vcam: bool,
     initial_auto_tilt: bool,
     rx: Receiver<WorkerCommand>,
@@ -555,7 +566,9 @@ fn spawn_capture_worker(
         let mut vcam: Option<VirtualCameraSession> = None;
         let mut effects = initial_effects;
         let mut gestures = initial_gestures;
+        let mut avatar = initial_avatar;
         let mut processor = EffectsProcessor::new();
+        let mut avatar_processor = AvatarProcessor::new();
         let mut recognizer = GestureRecognizer::new();
         let mut particles = ParticleSystem::new();
 
@@ -564,6 +577,16 @@ fn spawn_capture_worker(
             if let Err(e) = processor.load_custom_background(Path::new(&effects.custom_bg_path)) {
                 if let Ok(mut st) = shared.lock() {
                     st.bg_load_status = e;
+                }
+            }
+        }
+        // 若設定中已有自訂虛擬角色頭像 PNG，啟動時先預載
+        if !avatar.custom_head_png.trim().is_empty() {
+            if let Err(e) =
+                avatar_processor.load_custom_head_png(Path::new(&avatar.custom_head_png))
+            {
+                if let Ok(mut st) = shared.lock() {
+                    st.avatar_status = e;
                 }
             }
         }
@@ -723,6 +746,24 @@ fn spawn_capture_worker(
                     }
                     WorkerCommand::UpdateGestures(new_gestures) => {
                         gestures = new_gestures;
+                    }
+                    WorkerCommand::UpdateAvatar(new_avatar) => {
+                        avatar = new_avatar;
+                    }
+                    WorkerCommand::LoadCustomAvatarHead(path_str) => {
+                        let status = if path_str.trim().is_empty() {
+                            avatar_processor.clear_custom_head();
+                            "已清除自訂頭像".to_string()
+                        } else {
+                            match avatar_processor.load_custom_head_png(Path::new(&path_str)) {
+                                Ok(()) => "✓ 已成功載入自訂 PNG 頭像！".to_string(),
+                                Err(e) => e,
+                            }
+                        };
+                        if let Ok(mut st) = shared.lock() {
+                            st.avatar_status = status;
+                        }
+                        ctx.request_repaint();
                     }
                     WorkerCommand::SpawnParticles(kind) => {
                         particles.spawn_burst(kind, 12);
@@ -909,7 +950,9 @@ fn spawn_capture_worker(
                     let mut has_fg_mask = has_hw_fg_mask;
                     if !using_hw_depth {
                         let need_ai_bg = effects.virtual_bg != VirtualBgMode::Off && effects.use_ai_bg;
-                        let need_aura_mask = !has_fg_mask && particles.has_active_flame_aura();
+                        let need_aura_mask = !has_fg_mask
+                            && (particles.has_active_flame_aura()
+                                || AvatarProcessor::needs_fg_mask(&avatar));
                         if (need_ai_bg || need_aura_mask)
                             && ai_engine.has_segmentation()
                             && ai_engine.segment_foreground(&local_rgba, &mut depth_mask_buf)
@@ -927,7 +970,9 @@ fn spawn_capture_worker(
 
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
                     if is_webcam {
-                        if gestures.enabled && ai_engine.has_pose() {
+                        let need_pose = gestures.enabled
+                            || (avatar.enabled && avatar.head_mask != HeadMaskKind::None);
+                        if need_pose && ai_engine.has_pose() {
                             let mirror = mirror_flag.load(Ordering::Relaxed);
                             latest_ai_skeleton = ai_engine.estimate_skeleton(&local_rgba, mirror);
                             if let Some(skel) = latest_ai_skeleton.as_ref() {
@@ -1011,6 +1056,42 @@ fn spawn_capture_worker(
                     }
 
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
+
+                    // 套用「虛擬角色」引擎（輪廓材質變身、影分身與動態頭套）
+                    if avatar.enabled {
+                        let mirror_now = mirror_flag.load(Ordering::Relaxed);
+                        let avatar_skel = if is_webcam {
+                            latest_ai_skeleton
+                        } else {
+                            None
+                        };
+                        let (head_px, shoulder_w_px) = if let Some(sk) = avatar_skel.as_ref() {
+                            let hp = project_joint_to_color_px(sk.head, mirror_now);
+                            let sl = project_joint_to_color_px(sk.shoulder_left, mirror_now);
+                            let sr = project_joint_to_color_px(sk.shoulder_right, mirror_now);
+                            let sw = match (sl, sr) {
+                                (Some(l), Some(r)) => ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt(),
+                                _ => 140.0,
+                            };
+                            (hp, sw)
+                        } else {
+                            (Some((latest_head_x, 165.0)), 140.0)
+                        };
+                        let hand_gest = latest_hand_analysis.as_ref().map(|h| h.gesture_name);
+                        avatar_processor.apply_in_place(
+                            &mut local_rgba,
+                            if has_fg_mask {
+                                Some(depth_mask_buf.as_slice())
+                            } else {
+                                None
+                            },
+                            head_px,
+                            shoulder_w_px,
+                            hand_gest,
+                            &avatar,
+                        );
+                    }
+
                     particles.update_and_render(
                         &mut local_rgba,
                         skeleton_overlay,
@@ -1395,6 +1476,7 @@ impl KinectTiltApp {
             Arc::clone(&mirror_flag),
             config.effects.clone(),
             config.gestures.clone(),
+            config.avatar.clone(),
             config.auto_start_vcam,
             config.auto_tilt_enabled,
             cmd_rx,
@@ -2186,6 +2268,7 @@ impl KinectTiltApp {
         vcam_msg: &str,
         has_captured_bg: bool,
         bg_load_status: &str,
+        avatar_status: &str,
         has_ai_seg: bool,
         has_ai_pose: bool,
         head_offset_deg: Option<f32>,
@@ -2195,9 +2278,9 @@ impl KinectTiltApp {
         motor_moving: bool,
         cooldown_remaining: f32,
     ) {
-        // 頂部三頁切換列
+        // 頂部四頁切換列
         ui.horizontal(|ui| {
-            let tab_w = (ui.available_width() - 20.0) / 3.0;
+            let tab_w = (ui.available_width() - 24.0) / 4.0;
             if ui
                 .add_sized(
                     [tab_w, 30.0],
@@ -2228,6 +2311,16 @@ impl KinectTiltApp {
             {
                 self.active_tab = ControlTab::Gestures;
             }
+            if ui
+                .add_sized(
+                    [tab_w, 30.0],
+                    egui::Button::new(egui::RichText::new("虛擬角色").strong())
+                        .selected(self.active_tab == ControlTab::Avatar),
+                )
+                .clicked()
+            {
+                self.active_tab = ControlTab::Avatar;
+            }
         });
 
         ui.add_space(6.0);
@@ -2256,6 +2349,9 @@ impl KinectTiltApp {
             ),
             ControlTab::Gestures => {
                 self.ui_gestures_tab(ui, is_kinect, has_ai_pose, last_gesture_event)
+            }
+            ControlTab::Avatar => {
+                self.ui_avatar_tab(ui, is_kinect, has_ai_seg, has_ai_pose, avatar_status)
             }
         });
     }
@@ -3768,6 +3864,195 @@ impl KinectTiltApp {
             self.sync_gestures();
         }
     }
+
+    /// 分頁 4：虛擬角色（輪廓材質變身、影分身之術與動態頭套／自訂 PNG 頭像）
+    fn ui_avatar_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        is_kinect: bool,
+        has_ai_seg: bool,
+        has_ai_pose: bool,
+        avatar_status: &str,
+    ) {
+        let mut changed = false;
+        let seg_ready = is_kinect || has_ai_seg;
+        let pose_ready = is_kinect || has_ai_pose;
+
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(egui::RichText::new("🎭 虛擬角色總開關").size(15.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .checkbox(&mut self.config.avatar.enabled, "啟用虛擬角色")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "結合去背輪廓與骨架追蹤，把真人替換成各種酷炫材質、影分身或動態 VTuber 頭套（建議搭配「特效/背景」分頁的虛擬背景一起使用）",
+                        )
+                        .size(11.5)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                    )
+                    .wrap(),
+                );
+            });
+
+        ui.add_space(8.0);
+
+        // --- 區塊 1：輪廓材質變身與影分身之術 ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(self.config.avatar.enabled && seg_ready, |ui| {
+                    ui.strong(egui::RichText::new("人物輪廓材質變身（動作 100% 同步）").size(14.5));
+                    if !seg_ready {
+                        ui.label(
+                            egui::RichText::new("⚠ 需要 Kinect 深度或 models/ 人像去背模型")
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(251, 191, 36)),
+                        );
+                    }
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("變身材質：");
+                        egui::ComboBox::from_id_salt("avatar_silhouette_mat")
+                            .width(ui.available_width())
+                            .selected_text(self.config.avatar.silhouette_material.label())
+                            .show_ui(ui, |ui| {
+                                for &(mat, lbl) in SilhouetteMaterial::all_with_labels() {
+                                    if ui
+                                        .selectable_label(
+                                            self.config.avatar.silhouette_material == mat,
+                                            lbl,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.config.avatar.silhouette_material = mat;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.add_space(4.0);
+                    if ui
+                        .checkbox(
+                            &mut self.config.avatar.enable_clones,
+                            "👥 開啟「影分身之術」（左右雙重延遲殘影分身）",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // --- 區塊 2：動態 VTuber 頭套／自訂 PNG 頭像 ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(self.config.avatar.enabled && pose_ready, |ui| {
+                    ui.strong(egui::RichText::new("動態頭套 / 自訂 PNG 頭像").size(14.5));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "自動跟隨頭部位置與肩膀寬度縮放；比出 ✌️/🤟 切換愛心眼，比出 👍 戴上酷炫墨鏡！",
+                            )
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("頭部替換：");
+                        egui::ComboBox::from_id_salt("avatar_head_mask")
+                            .width(ui.available_width())
+                            .selected_text(self.config.avatar.head_mask.label())
+                            .show_ui(ui, |ui| {
+                                for &(kind, lbl) in HeadMaskKind::all_with_labels() {
+                                    if ui
+                                        .selectable_label(self.config.avatar.head_mask == kind, lbl)
+                                        .clicked()
+                                    {
+                                        self.config.avatar.head_mask = kind;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("頭套大小：");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.config.avatar.head_scale, 0.6..=1.8)
+                                    .step_by(0.05)
+                                    .suffix("x"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    if self.config.avatar.head_mask == HeadMaskKind::CustomPng {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("📂 選擇 PNG 頭像...").clicked() {
+                                if let Some(path) = pick_avatar_head_png() {
+                                    self.config.avatar.custom_head_png = path.clone();
+                                    let _ = self
+                                        .cmd_tx
+                                        .send(WorkerCommand::LoadCustomAvatarHead(path));
+                                    changed = true;
+                                }
+                            }
+                            if !self.config.avatar.custom_head_png.is_empty()
+                                && ui.button("清除").clicked()
+                            {
+                                self.config.avatar.custom_head_png.clear();
+                                let _ = self
+                                    .cmd_tx
+                                    .send(WorkerCommand::LoadCustomAvatarHead(String::new()));
+                                changed = true;
+                            }
+                        });
+                        if !avatar_status.is_empty() {
+                            ui.label(
+                                egui::RichText::new(avatar_status)
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(134, 239, 172)),
+                            );
+                        }
+                    }
+                });
+            });
+
+        if changed {
+            save_config(&self.config);
+            let _ = self
+                .cmd_tx
+                .send(WorkerCommand::UpdateAvatar(self.config.avatar.clone()));
+        }
+    }
 }
 
 /// 繪製單一「手勢名稱 + 觸發動作下拉選單」輔助列（含預設特效、系統事件與自訂系統事件）
@@ -3854,6 +4139,7 @@ impl eframe::App for KinectTiltApp {
             vcam_msg,
             has_captured_bg,
             bg_load_status,
+            avatar_status,
             has_ai_seg,
             has_ai_pose,
             head_offset_deg,
@@ -3882,6 +4168,7 @@ impl eframe::App for KinectTiltApp {
                     st.vcam_message.clone(),
                     st.has_captured_bg,
                     st.bg_load_status.clone(),
+                    st.avatar_status.clone(),
                     st.has_ai_seg,
                     st.has_ai_pose,
                     st.head_offset_deg,
@@ -3904,6 +4191,7 @@ impl eframe::App for KinectTiltApp {
                     VCamState::Stopped,
                     String::new(),
                     false,
+                    String::new(),
                     String::new(),
                     false,
                     false,
@@ -4013,6 +4301,7 @@ impl eframe::App for KinectTiltApp {
                     &vcam_msg,
                     has_captured_bg,
                     &bg_load_status,
+                    &avatar_status,
                     has_ai_seg,
                     has_ai_pose,
                     head_offset_deg,
@@ -4138,5 +4427,13 @@ fn pick_app_file() -> Option<String> {
     pick_file_dialog(
         "應用程式或捷徑 (*.exe;*.lnk;*.bat;*.cmd)\0*.exe;*.lnk;*.bat;*.cmd\0所有檔案 (*.*)\0*.*\0\0",
         "選擇要啟動的應用程式或捷徑\0",
+    )
+}
+
+/// 呼叫 Windows 原生檔案選擇對話框挑選自訂虛擬角色 PNG 透明頭像
+fn pick_avatar_head_png() -> Option<String> {
+    pick_file_dialog(
+        "PNG / 圖片 (*.png;*.jpg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0所有檔案 (*.*)\0*.*\0\0",
+        "選擇虛擬角色自訂頭像圖片（建議透明背景 PNG）\0",
     )
 }

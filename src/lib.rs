@@ -2,6 +2,7 @@
 
 pub mod ai_vision;
 pub mod autostart;
+pub mod avatar;
 pub mod effects;
 pub mod gestures;
 pub mod kinect;
