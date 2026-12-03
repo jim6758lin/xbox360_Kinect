@@ -3,6 +3,7 @@ members = [
     ".",
     "crates/kinect_vcam_ipc",
     "crates/kinect_vcam_source",
+    "crates/kinect_dshow_source",
 ]
 resolver = "2"
 

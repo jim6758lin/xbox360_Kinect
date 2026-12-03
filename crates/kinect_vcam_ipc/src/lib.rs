@@ -31,6 +31,19 @@ pub const CLSID_KINECT_VCAM_SOURCE_STR: &str = "{7E4A91B2-5C38-4D1F-9A64-2B8D3E1
 /// 虛擬鏡頭在 Windows 11 系統與各視訊軟體中的顯示名稱
 pub const VCAM_FRIENDLY_NAME: &str = "Kinect 360 Studio Cam";
 
+/// DirectShow 虛擬鏡頭 Filter 專屬 CLSID：`{9A2C4E10-7B12-4A88-9F31-5D2E8C4A1B77}`
+pub const CLSID_KINECT_DSHOW_SOURCE: GUID =
+    GUID::from_u128(0x9a2c_4e10_7b12_4a88_9f31_5d2e8c4a1b77);
+
+/// DirectShow 虛擬鏡頭 COM CLSID 的註冊表標準字串形式
+pub const CLSID_KINECT_DSHOW_SOURCE_STR: &str = "{9A2C4E10-7B12-4A88-9F31-5D2E8C4A1B77}";
+
+/// DirectShow 虛擬鏡頭在 Chrome／OBS／Zoom 等軟體中的顯示名稱
+pub const DSHOW_FRIENDLY_NAME: &str = "Kinect 360 DirectShow Cam";
+
+/// DirectShow COM DLL 診斷日誌路徑
+pub const DSHOW_LOG_PATH: &str = r"C:\ProgramData\Kinect360Studio\dshow_source.log";
+
 /// 跨 Session 共享資料夾路徑（於 `regsvr32` 時設定 Users 與 LocalService 皆可讀寫）
 pub const SHARED_DIR_PATH: &str = r"C:\ProgramData\Kinect360Studio";
 
@@ -441,6 +454,25 @@ pub fn convert_rgba_to_rgb32(rgba: &[u8], rgb32: &mut [u8]) {
         dst[1] = src[1]; // G
         dst[2] = src[0]; // R
         dst[3] = 255;    // X / A
+    }
+}
+
+/// 將 640x480 RGBA8 影像轉換為 DirectShow RGB32（BGRX，Bottom-Up 正立 DIB 排列）
+pub fn convert_rgba_to_rgb32_bottom_up(rgba: &[u8], rgb32: &mut [u8]) {
+    debug_assert_eq!(rgba.len(), RGBA_FRAME_BYTES);
+    debug_assert_eq!(rgb32.len(), RGBA_FRAME_BYTES);
+
+    let row_bytes = VCAM_WIDTH * 4;
+    for y in 0..VCAM_HEIGHT {
+        let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        let dst_y = VCAM_HEIGHT - 1 - y;
+        let dst_row = &mut rgb32[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+        for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            dst[0] = src[2]; // B
+            dst[1] = src[1]; // G
+            dst[2] = src[0]; // R
+            dst[3] = 255;    // X
+        }
     }
 }
 

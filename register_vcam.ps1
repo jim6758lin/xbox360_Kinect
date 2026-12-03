@@ -50,20 +50,34 @@ Copy-Item -Path $srcDll -Destination $installedDll -Force
 Write-Host "設定共享資料夾與 DLL 權限：$sharedDir" -ForegroundColor Cyan
 icacls $sharedDir /grant "*S-1-5-32-545:(OI)(CI)M" /grant "NT AUTHORITY\LOCAL SERVICE:(OI)(CI)M" /grant "*S-1-15-2-1:(OI)(CI)RX" /T /Q | Out-Null
 
-# 4. 呼叫 regsvr32 註冊固定路徑的 COM DLL 至 HKLM
-Write-Host "正在註冊 COM 元件：$installedDll" -ForegroundColor Cyan
+# 4. 呼叫 regsvr32 註冊固定路徑的 COM DLL 至 HKLM（Win11 MF + DirectShow 雙引擎共存）
+Write-Host "正在註冊 MF 虛擬鏡頭 COM 元件：$installedDll" -ForegroundColor Cyan
 $proc = Start-Process "regsvr32.exe" -ArgumentList "/s `"$installedDll`"" -Wait -PassThru
+
+$dshowCandidates = @(
+    (Join-Path $scriptDir "target\release\kinect_dshow_source.dll"),
+    (Join-Path $scriptDir "target\release\deps\kinect_dshow_source.dll")
+) | Where-Object { Test-Path $_ }
+$srcDShowDll = $dshowCandidates | Sort-Object { (Get-Item $_).LastWriteTime } -Descending | Select-Object -First 1
+$dshowExit = 0
+if ($srcDShowDll) {
+    $installedDShowDll = Join-Path $sharedDir "kinect_dshow_source.dll"
+    Copy-Item -Path $srcDShowDll -Destination $installedDShowDll -Force
+    Write-Host "正在註冊 DirectShow 虛擬鏡頭 COM 元件：$installedDShowDll" -ForegroundColor Cyan
+    $procDShow = Start-Process "regsvr32.exe" -ArgumentList "/s `"$installedDShowDll`"" -Wait -PassThru
+    $dshowExit = $procDShow.ExitCode
+}
 
 # 5. 重新啟動 FrameServer（視系統需求自動待命）
 Start-Service -Name "FrameServer" -ErrorAction SilentlyContinue
 
-if ($proc.ExitCode -eq 0) {
+if ($proc.ExitCode -eq 0 -and $dshowExit -eq 0) {
     Write-Host ""
-    Write-Host "[成功] 已完成 Kinect 360 Studio Cam 原生虛擬鏡頭安裝與註冊！" -ForegroundColor Green
+    Write-Host "[成功] 已完成 MF (Kinect 360 Studio Cam) ＋ DirectShow (Kinect 360 DirectShow Cam) 雙虛擬鏡頭安裝與註冊！" -ForegroundColor Green
     Write-Host "安裝路徑：$installedDll" -ForegroundColor Green
     Write-Host "（以後重新 cargo build 不再被系統鎖檔；若更新 DLL 只需再執行一次本腳本）" -ForegroundColor Gray
 } else {
-    Write-Host "[失敗] regsvr32 結束代碼：$($proc.ExitCode)" -ForegroundColor Red
+    Write-Host "[失敗] regsvr32 結束代碼：MF=$($proc.ExitCode), DirectShow=$dshowExit" -ForegroundColor Red
 }
 
 Write-Host ""
