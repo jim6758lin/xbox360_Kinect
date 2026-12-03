@@ -234,6 +234,7 @@ pub struct Avatar3DRenderer {
     frame_rgba: Vec<u8>,
     smooth_root_offset: Vec3,
     smooth_head_rot: Vec3,
+    smooth_size_scale: f32,
 }
 
 impl Avatar3DRenderer {
@@ -439,6 +440,7 @@ impl Avatar3DRenderer {
             frame_rgba: vec![0u8; VCAM_WIDTH * VCAM_HEIGHT * 4],
             smooth_root_offset: Vec3::ZERO,
             smooth_head_rot: Vec3::ZERO,
+            smooth_size_scale: 1.0,
         })
     }
 
@@ -820,7 +822,7 @@ impl Avatar3DRenderer {
         } else {
             min_pt.y + height * 0.68
         };
-        let camera_dist = (height * 0.88).max(0.4);
+        let camera_dist = (height * 1.32).max(0.5);
         let model_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -871,13 +873,21 @@ impl Avatar3DRenderer {
         self.queue
             .write_buffer(&self.joints_buffer, 0, bytemuck::cast_slice(&joint_palette));
 
-        // 2. 設定透視投影與三點打光（手勢比出愛心/比讚時微調邊緣氛圍光色）
+        // 2. 設定透視投影與三點打光（依真人肩寬動態縮放相機距離，使 3D 角色大小與本人一致）
+        let target_scale = if pose.shoulder_width_px > 20.0 {
+            (pose.shoulder_width_px / 135.0).clamp(0.55, 1.55)
+        } else {
+            1.0
+        };
+        self.smooth_size_scale = self.smooth_size_scale * 0.85 + target_scale * 0.15;
+        let dyn_dist = self.model.camera_dist / self.smooth_size_scale;
+
         let aspect = VCAM_WIDTH as f32 / VCAM_HEIGHT as f32;
         let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect, 0.05, 50.0);
         let cam_pos = Vec3::new(
             0.0,
             self.model.focus_y + self.model.body_scale * 0.03,
-            self.model.facing_z * self.model.camera_dist,
+            self.model.facing_z * dyn_dist,
         );
         let view = Mat4::look_at_rh(
             cam_pos,
@@ -1018,7 +1028,7 @@ impl Avatar3DRenderer {
         let target_root = if let Some((sx, sy)) = pose.shoulder_center_px {
             let nx = ((sx - 320.0) / 320.0).clamp(-0.65, 0.65) * fz;
             let ny = ((220.0 - sy) / 240.0).clamp(-0.45, 0.45);
-            Vec3::new(nx * scale * 0.25, ny * scale * 0.16 + breath, 0.0)
+            Vec3::new(nx * scale * 0.38, ny * scale * 0.22 + breath, 0.0)
         } else {
             Vec3::new(0.0, breath, 0.0)
         };
@@ -1531,8 +1541,8 @@ impl Avatar3DRenderer {
                 double_sided: false,
                 rigid_node: None,
             }],
-            focus_y: 1.24,
-            camera_dist: 1.45,
+            focus_y: 1.18,
+            camera_dist: 2.35,
             facing_z: 1.0,
             body_scale: 1.65,
         }
