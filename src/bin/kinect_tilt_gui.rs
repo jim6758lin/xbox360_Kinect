@@ -448,9 +448,17 @@ fn update_skeleton_tracking_and_triggers(
         hand_span_m,
     };
 
+    // 若目前有任何畫面特效正在進行中，全域鎖定並重置手勢計時器，待特效結束後才允許觸發新事件
+    if particles.has_active_effect() {
+        recognizer.reset_hold_timers();
+        return;
+    }
+
     let (left_elbow_deg, right_elbow_deg) = compute_elbow_angles_deg(skel);
-    let mut triggered = recognizer.update(skel, gestures);
-    triggered.extend(recognizer.update_grid_rules(left_palm_px, right_palm_px, gestures));
+    let mut triggered = recognizer.update_grid_rules(left_palm_px, right_palm_px, gestures);
+    if triggered.is_empty() {
+        triggered = recognizer.update(skel, gestures);
+    }
     for (g_name, action) in triggered {
         match action {
             GestureAction::None => {}
@@ -521,6 +529,8 @@ fn update_skeleton_tracking_and_triggers(
             );
         }
         ctx.request_repaint();
+        // 每幀最多僅觸發單一事件，避免同幀多個手勢／規則連環觸發
+        break;
     }
 }
 

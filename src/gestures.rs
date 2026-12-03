@@ -473,6 +473,7 @@ pub struct GestureRecognizer {
     grid_hold_since: Vec<Option<Instant>>,
     grid_last_seen: Vec<Instant>,
     grid_last_fired: Vec<Instant>,
+    grid_global_cooldown_until: Instant,
 }
 
 /// 單手水平揮手追蹤狀態
@@ -570,6 +571,25 @@ impl GestureRecognizer {
             grid_hold_since: Vec::new(),
             grid_last_seen: Vec::new(),
             grid_last_fired: Vec::new(),
+            grid_global_cooldown_until: past,
+        }
+    }
+
+    /// 清除所有正在累積中的持續計時器（於畫面特效進行期間呼叫，避免結束後瞬間誤觸）
+    pub fn reset_hold_timers(&mut self) {
+        self.hands_up_since = None;
+        self.hands_on_head_since = None;
+        self.right_head_since = None;
+        self.left_head_since = None;
+        self.right_arm_90_since = None;
+        self.left_arm_up_since = None;
+        self.punch_right_since = None;
+        self.punch_left_since = None;
+        for s in &mut self.pose_hold_since {
+            *s = None;
+        }
+        for s in &mut self.grid_hold_since {
+            *s = None;
         }
     }
 
@@ -841,6 +861,14 @@ impl GestureRecognizer {
             self.grid_last_fired.resize(len, now - Duration::from_secs(10));
         }
 
+        // 若正處於全域互斥冷卻期間（1.5 秒內），暫停累積並略過所有九宮格規則
+        if now < self.grid_global_cooldown_until {
+            for s in &mut self.grid_hold_since {
+                *s = None;
+            }
+            return fired;
+        }
+
         let to_cell = |px: (f32, f32)| -> u8 {
             let col = ((px.0 / VCAM_WIDTH as f32) * 3.0).floor().clamp(0.0, 2.0) as u8;
             let row = ((px.1 / VCAM_HEIGHT as f32) * 3.0).floor().clamp(0.0, 2.0) as u8;
@@ -848,6 +876,27 @@ impl GestureRecognizer {
         };
         let left_cell = left_px.map(to_cell);
         let right_cell = right_px.map(to_cell);
+
+        // 計算規則條件嚴格度分數：雙手同時條件優先於單手／排除條件
+        let rule_specificity = |rule: &GridZoneRule| -> u8 {
+            let base = match rule.hand {
+                GridHandTarget::BothHands => 4,
+                _ => 1,
+            };
+            let extra = if rule.use_and {
+                match rule.hand_b {
+                    GridSecondaryHandTarget::RightHand
+                    | GridSecondaryHandTarget::LeftHand
+                    | GridSecondaryHandTarget::EitherHand => 3,
+                    GridSecondaryHandTarget::NoLeftHand | GridSecondaryHandTarget::NoRightHand => 1,
+                }
+            } else {
+                0
+            };
+            base + extra
+        };
+
+        let mut best_candidate: Option<((u8, u32), String, GestureAction)> = None;
 
         for (idx, rule) in settings.grid_rules.iter().enumerate() {
             if rule.action == GestureAction::None {
@@ -900,8 +949,26 @@ impl GestureRecognizer {
                 } else {
                     format!("九宮格{}({})", rule.cell, rule.hand.label())
                 };
-                fired.push((desc, rule.action));
+                let key = (
+                    rule_specificity(rule),
+                    (rule.hold_secs.clamp(0.0, 30.0) * 10.0) as u32,
+                );
+                let replace = best_candidate
+                    .as_ref()
+                    .is_none_or(|(best_key, _, _)| key > *best_key);
+                if replace {
+                    best_candidate = Some((key, desc, rule.action));
+                }
             }
+        }
+
+        if let Some((_, desc, action)) = best_candidate {
+            // 同幀僅觸發條件最嚴格的一條，並啟動 1.5 秒全域互斥冷卻
+            self.grid_global_cooldown_until = now + Duration::from_millis(1500);
+            for s in &mut self.grid_hold_since {
+                *s = None;
+            }
+            fired.push((desc, action));
         }
 
         fired
@@ -1108,6 +1175,18 @@ impl ParticleSystem {
     /// 目前是否正處於「熊熊火焰鬥氣」特效期間（供背景執行緒決定是否擷取前景去背輪廓遮罩）
     pub fn has_active_flame_aura(&self) -> bool {
         self.flame_aura.is_some()
+    }
+
+    /// 目前是否有任何畫面特效正在進行中（尚未結束前全域鎖定，不觸發其他事件）
+    pub fn has_active_effect(&self) -> bool {
+        !self.particles.is_empty()
+            || self.lightning.is_some()
+            || self.sword.is_some()
+            || self.plaque.is_some()
+            || self.flame_aura.is_some()
+            || self.basketball.is_some()
+            || self.boxing_gloves.is_some()
+            || self.kamehameha.is_some()
     }
 
     /// 觸發「投籃空心入網」特效：先出現於雙手掌之間停留 2 秒後投出，再於右上角籃球架空心入網
