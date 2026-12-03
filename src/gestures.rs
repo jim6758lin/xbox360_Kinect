@@ -773,6 +773,10 @@ pub struct SkeletonOverlayInput {
     pub right_hand_px: Option<(f32, f32)>,
     pub right_elbow_px: Option<(f32, f32)>,
     pub left_hand_px: Option<(f32, f32)>,
+    /// 實際位於畫面內的左手掌／拳頭中心座標（未夾邊，超出畫面則為 None）
+    pub left_palm_px: Option<(f32, f32)>,
+    /// 實際位於畫面內的右手掌／拳頭中心座標（未夾邊，超出畫面則為 None）
+    pub right_palm_px: Option<(f32, f32)>,
     pub hands_above_head: bool,
     pub hand_span_m: f32,
 }
@@ -1265,6 +1269,35 @@ pub fn project_joint_to_color_px(joint: Vector4, mirror_horizontal: bool) -> Opt
         cx.clamp(20.0, VCAM_WIDTH as f32 - 20.0),
         cy.clamp(20.0, VCAM_HEIGHT as f32 - 20.0),
     ))
+}
+
+/// 推算手掌／拳頭中心並投影至 640x480 畫面座標；若掌心不在畫面範圍內則回傳 `None`（避免手臂誤判格子）
+pub fn project_palm_to_color_px(
+    hand: Vector4,
+    elbow: Vector4,
+    mirror_horizontal: bool,
+) -> Option<(f32, f32)> {
+    let palm = Vector4 {
+        x: hand.x + (hand.x - elbow.x) * 0.22,
+        y: hand.y + (hand.y - elbow.y) * 0.22,
+        z: hand.z + (hand.z - elbow.z) * 0.22,
+        w: 1.0,
+    };
+    if palm.z <= 0.25 {
+        return None;
+    }
+    const FOCAL: f32 = 531.15;
+    let raw_x = 320.0 + (palm.x / palm.z) * FOCAL;
+    let cy = 240.0 - (palm.y / palm.z) * FOCAL;
+    let cx = if mirror_horizontal {
+        639.0 - raw_x
+    } else {
+        raw_x
+    };
+    if cx < 8.0 || cx > (VCAM_WIDTH as f32 - 8.0) || cy < 8.0 || cy > (VCAM_HEIGHT as f32 - 8.0) {
+        return None;
+    }
+    Some((cx, cy))
 }
 
 /// 繪製從天而降的閃耀分岔落雷特效
@@ -2046,6 +2079,8 @@ mod tests {
                 right_hand_px: Some((400.0, 280.0)),
                 right_elbow_px: Some((420.0, 360.0)),
                 left_hand_px: Some((260.0, 280.0)),
+                left_palm_px: Some((260.0, 260.0)),
+                right_palm_px: Some((400.0, 260.0)),
                 hands_above_head: false,
                 hand_span_m: 0.4,
             },

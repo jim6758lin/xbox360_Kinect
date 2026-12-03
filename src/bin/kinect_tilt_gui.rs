@@ -20,7 +20,7 @@ use kinect_tilt::effects::{
 use kinect_tilt::gestures::{
     CustomPose, GestureAction, GestureRecognizer, GestureSettings, GridHandTarget, GridZoneRule,
     ParticleKind, ParticleSystem, SkeletonOverlayInput, extract_pose_feature,
-    project_joint_to_color_px, trigger_system_key_action,
+    project_joint_to_color_px, project_palm_to_color_px, trigger_system_key_action,
 };
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
@@ -419,6 +419,8 @@ fn update_skeleton_tracking_and_triggers(
     let rh_px = project_joint_to_color_px(skel.hand_right, mirror);
     let re_px = project_joint_to_color_px(skel.elbow_right, mirror);
     let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
+    let left_palm_px = project_palm_to_color_px(skel.hand_left, skel.elbow_left, mirror);
+    let right_palm_px = project_palm_to_color_px(skel.hand_right, skel.elbow_right, mirror);
     let dx = skel.hand_left.x - skel.hand_right.x;
     let dy = skel.hand_left.y - skel.hand_right.y;
     let dz = skel.hand_left.z - skel.hand_right.z;
@@ -430,13 +432,15 @@ fn update_skeleton_tracking_and_triggers(
         right_hand_px: rh_px,
         right_elbow_px: re_px,
         left_hand_px: lh_px,
+        left_palm_px,
+        right_palm_px,
         hands_above_head,
         hand_span_m,
     };
 
     let (left_elbow_deg, right_elbow_deg) = compute_elbow_angles_deg(skel);
     let mut triggered = recognizer.update(skel, gestures);
-    triggered.extend(recognizer.update_grid_rules(lh_px, rh_px, gestures));
+    triggered.extend(recognizer.update_grid_rules(left_palm_px, right_palm_px, gestures));
     for (g_name, action) in triggered {
         match action {
             GestureAction::None => {}
@@ -953,9 +957,9 @@ fn spawn_capture_worker(
                             st.fps = fps;
                         }
 
-                        // 更新即時手臂／手指關節／九宮格手部位置遙測列與 LOG 紀錄
-                        let left_cell = skeleton_overlay.left_hand_px.map(px_to_grid_cell);
-                        let right_cell = skeleton_overlay.right_hand_px.map(px_to_grid_cell);
+                        // 更新即時手臂／手指關節／九宮格掌心或拳頭位置遙測列與 LOG 紀錄
+                        let left_cell = skeleton_overlay.left_palm_px.map(px_to_grid_cell);
+                        let right_cell = skeleton_overlay.right_palm_px.map(px_to_grid_cell);
                         if (left_cell.is_some() || right_cell.is_some())
                             && (left_cell, right_cell) != last_grid_cells
                         {
