@@ -494,15 +494,21 @@ impl AiVisionEngine {
             return None;
         }
 
-        // 依前臂指向將裁切中心往指尖方向微調，包覆整個手掌與五指
+        // 依前臂指向將裁切中心往指尖方向推進（避免肘關節被納入裁切框內而誤抓手肘）
         let (cx, cy) = if let Some((ex, ey)) = elbow_px {
             let dx = hand_px.0 - ex;
             let dy = hand_px.1 - ey;
-            (hand_px.0 + dx * 0.30, hand_px.1 + dy * 0.30)
+            let arm_len = (dx * dx + dy * dy).sqrt();
+            if arm_len >= 20.0 {
+                let shift = (arm_len * 0.32).clamp(16.0, 36.0);
+                (hand_px.0 + (dx / arm_len) * shift, hand_px.1 + (dy / arm_len) * shift)
+            } else {
+                (hand_px.0, hand_px.1 - 18.0)
+            }
         } else {
             (hand_px.0, hand_px.1 - 18.0)
         };
-        let box_size = 176.0_f32;
+        let box_size = 152.0_f32;
         let half = box_size * 0.5;
         let x0 = (cx - half).clamp(0.0, VCAM_WIDTH as f32 - box_size);
         let y0 = (cy - half).clamp(0.0, VCAM_HEIGHT as f32 - box_size);
@@ -518,7 +524,7 @@ impl AiVisionEngine {
             return None;
         }
         let confidence = conf_raw[0];
-        if confidence < 0.30 {
+        if confidence < 0.50 {
             return None;
         }
 
@@ -530,6 +536,14 @@ impl AiVisionEngine {
         let mid_mcp = pt(9);
         let palm_len = dist3(wrist, mid_mcp).max(12.0);
         let px_scale = box_size / HAND_W as f32;
+        let wrist_px = (x0 + wrist[0] * px_scale, y0 + wrist[1] * px_scale);
+        let palm_center_px = (
+            (x0 + mid_mcp[0] * px_scale).clamp(0.0, VCAM_WIDTH as f32 - 1.0),
+            (y0 + mid_mcp[1] * px_scale).clamp(0.0, VCAM_HEIGHT as f32 - 1.0),
+        );
+        if !is_valid_palm_geometry(hand_px, elbow_px, wrist_px, palm_center_px) {
+            return None;
+        }
 
         // 計算五指關節彎曲角度（180° = 伸直，越小代表指節越彎曲）
         let finger_angles_deg = [
@@ -562,11 +576,6 @@ impl AiVisionEngine {
             thumb_index_gap_ratio,
             thumb_up,
             thumb_down,
-        );
-
-        let palm_center_px = (
-            (x0 + mid_mcp[0] * px_scale).clamp(0.0, VCAM_WIDTH as f32 - 1.0),
-            (y0 + mid_mcp[1] * px_scale).clamp(0.0, VCAM_HEIGHT as f32 - 1.0),
         );
 
         Some(HandAnalysis {
@@ -925,6 +934,47 @@ fn classify_finger_gesture(
     "🖐️ 偵測到手部關節"
 }
 
+/// 驗證 21 點手部模型輸出的手腕／掌心幾何是否合理，防止模型誤將手肘或前臂衣袖當成手掌
+fn is_valid_palm_geometry(
+    hand_px: (f32, f32),
+    elbow_px: Option<(f32, f32)>,
+    wrist_px: (f32, f32),
+    palm_center_px: (f32, f32),
+) -> bool {
+    let hypot = |a: (f32, f32), b: (f32, f32)| -> f32 {
+        ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+    };
+
+    // 掌心到手腕的像素距離必須落在合理人手範圍內
+    let palm_len_px = hypot(palm_center_px, wrist_px);
+    if !(12.0..=95.0).contains(&palm_len_px) {
+        return false;
+    }
+
+    // 偵測到的手腕／掌心不能飄離骨架手腕過遠
+    if hypot(wrist_px, hand_px) > 72.0 && hypot(palm_center_px, hand_px) > 84.0 {
+        return false;
+    }
+
+    // 若有手肘座標且前臂未嚴重縮短，拒絕任何比手腕更靠近手肘、或沿前臂倒退超過門檻的掌心結果
+    if let Some(elbow) = elbow_px {
+        let forearm_len = hypot(hand_px, elbow);
+        if forearm_len >= 25.0 {
+            if hypot(palm_center_px, elbow) < hypot(palm_center_px, hand_px) {
+                return false;
+            }
+            let ux = (hand_px.0 - elbow.0) / forearm_len;
+            let uy = (hand_px.1 - elbow.1) / forearm_len;
+            let proj = (palm_center_px.0 - hand_px.0) * ux + (palm_center_px.1 - hand_px.1) * uy;
+            if proj < -(forearm_len * 0.30).min(24.0) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
 /// 建立單一 ONNX Runtime Session（使用 2 個推論執行緒）
 fn build_session(env: &Environment, path: &Path) -> Option<Session> {
     Session::builder(env)
@@ -976,5 +1026,20 @@ mod tests {
         if engine.has_face_landmarks() {
             let _ = engine.analyze_face_roi(&rgba, (320.0, 180.0), 140.0);
         }
+    }
+
+    #[test]
+    fn test_is_valid_palm_geometry_rejects_elbow_and_bad_scale() {
+        let hand_px = (300.0, 200.0);
+        let elbow_px = Some((300.0, 300.0));
+        // 正常手掌往前延伸（高於手腕 y=200）應通過
+        assert!(is_valid_palm_geometry(hand_px, elbow_px, (298.0, 202.0), (300.0, 170.0)));
+        // 誤抓到手肘（靠近 y=300）應被拒絕
+        assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 290.0), (300.0, 265.0)));
+        // 沿前臂倒退超過門檻應被拒絕
+        assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 205.0), (300.0, 232.0)));
+        // 掌長過小（崩潰點）或過大應被拒絕
+        assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 200.0), (302.0, 195.0)));
+        assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 200.0), (300.0, 90.0)));
     }
 }
