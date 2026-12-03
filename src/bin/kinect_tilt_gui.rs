@@ -272,8 +272,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效")
             .with_icon(Arc::new(icon_data))
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([920.0, 580.0]),
+            .with_inner_size([1220.0, 740.0])
+            .with_min_inner_size([960.0, 620.0]),
         ..Default::default()
     };
 
@@ -1301,6 +1301,8 @@ struct KinectTiltApp {
     new_grid_action: GestureAction,
     launch_on_startup: bool,
     autostart_status: String,
+    detached_preview: bool,
+    detached_always_on_top: bool,
 }
 
 impl KinectTiltApp {
@@ -1369,6 +1371,8 @@ impl KinectTiltApp {
             new_grid_action: GestureAction::Particles(ParticleKind::Heart),
             launch_on_startup,
             autostart_status: String::new(),
+            detached_preview: false,
+            detached_always_on_top: true,
         }
     }
 
@@ -1563,6 +1567,146 @@ impl KinectTiltApp {
         }
     }
 
+    /// 繪製獨立無邊框預覽視訊子視窗（可拖曳移動、縮放大小、切換置頂與關閉）
+    fn show_detached_preview_viewport(&mut self, ctx: &egui::Context, conn: &ConnectionState) {
+        let viewport_id = egui::ViewportId::from_hash_of("kinect_detached_preview");
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("Kinect 360 預覽")
+            .with_inner_size([480.0, 360.0])
+            .with_min_inner_size([200.0, 150.0])
+            .with_decorations(false)
+            .with_resizable(true);
+        if self.detached_always_on_top {
+            builder = builder.with_always_on_top();
+        }
+
+        let mut close_now = false;
+        let mut toggle_top = false;
+
+        ctx.show_viewport_immediate(viewport_id, builder, |vctx, _class| {
+            if vctx.input(|i| i.viewport().close_requested()) {
+                close_now = true;
+                return;
+            }
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                .show(vctx, |ui| {
+                    let avail = ui.available_rect_before_wrap();
+                    let drag_resp = ui.allocate_rect(avail, egui::Sense::drag());
+                    if drag_resp.drag_started() {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+
+                    if *conn == ConnectionState::Connected {
+                        if let Some(tex) = &self.preview_texture {
+                            let aspect = COLOR_WIDTH as f32 / COLOR_HEIGHT as f32;
+                            let (draw_w, draw_h) = if avail.width() / avail.height() > aspect {
+                                (avail.height() * aspect, avail.height())
+                            } else {
+                                (avail.width(), avail.width() / aspect)
+                            };
+                            let img_rect = egui::Rect::from_center_size(
+                                avail.center(),
+                                egui::vec2(draw_w, draw_h),
+                            );
+                            ui.painter().image(
+                                tex.id(),
+                                img_rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    } else {
+                        ui.painter().text(
+                            avail.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "等待攝影機影像連線中...",
+                            egui::FontId::proportional(14.0),
+                            egui::Color32::from_rgb(148, 163, 184),
+                        );
+                    }
+
+                    // 右上角浮動控制列：置頂切換與關閉按鈕
+                    egui::Area::new(egui::Id::new("detached_preview_controls"))
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-6.0, 6.0))
+                        .show(vctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 185))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let pin_lbl = if self.detached_always_on_top {
+                                            "📌 置頂中"
+                                        } else {
+                                            "📍 置頂"
+                                        };
+                                        if ui
+                                            .small_button(pin_lbl)
+                                            .on_hover_text("切換視窗永遠在最上層")
+                                            .clicked()
+                                        {
+                                            toggle_top = true;
+                                        }
+                                        if ui
+                                            .small_button("✖")
+                                            .on_hover_text("關閉獨立視窗並恢復主視窗預覽")
+                                            .clicked()
+                                        {
+                                            close_now = true;
+                                        }
+                                    });
+                                });
+                        });
+
+                    // 右下角縮放拖曳手把（無邊框視窗也能輕鬆調整大小）
+                    egui::Area::new(egui::Id::new("detached_preview_resize"))
+                        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-2.0, -2.0))
+                        .show(vctx, |ui| {
+                            let (grip_rect, grip_resp) = ui.allocate_exact_size(
+                                egui::vec2(18.0, 18.0),
+                                egui::Sense::drag(),
+                            );
+                            ui.painter().text(
+                                grip_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "↘",
+                                egui::FontId::proportional(13.0),
+                                egui::Color32::from_rgba_unmultiplied(226, 232, 240, 180),
+                            );
+                            if grip_resp.drag_started() {
+                                vctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(
+                                    egui::ResizeDirection::SouthEast,
+                                ));
+                            }
+                        });
+                });
+
+            if toggle_top {
+                let next_level = if !self.detached_always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                };
+                vctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(next_level));
+            }
+            if close_now {
+                vctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+
+        if toggle_top {
+            self.detached_always_on_top = !self.detached_always_on_top;
+        }
+        if close_now {
+            self.detached_preview = false;
+        }
+    }
+
     /// 繪製頂部狀態列
     fn ui_top_bar(
         &mut self,
@@ -1695,6 +1839,18 @@ impl KinectTiltApp {
                 };
                 ui.strong(egui::RichText::new(title).size(14.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let pop_lbl = if self.detached_preview {
+                        "🔙 收回預覽"
+                    } else {
+                        "🪟 獨立視訊"
+                    };
+                    if ui
+                        .button(pop_lbl)
+                        .on_hover_text("將預覽畫面獨立成無標題小視窗（可置頂、拖曳與縮放）")
+                        .clicked()
+                    {
+                        self.detached_preview = !self.detached_preview;
+                    }
                     if ui
                         .checkbox(&mut self.config.show_grid, "九宮格輔助線")
                         .changed()
@@ -1729,7 +1885,27 @@ impl KinectTiltApp {
                 egui::Sense::hover(),
             );
 
-            if *conn == ConnectionState::Connected {
+            if self.detached_preview {
+                ui.painter().rect_filled(
+                    rect,
+                    8.0,
+                    egui::Color32::from_rgb(24, 29, 38),
+                );
+                ui.painter().text(
+                    rect.center() - egui::vec2(0.0, 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    "🪟 影像已於獨立視窗顯示中",
+                    egui::FontId::proportional(15.0),
+                    egui::Color32::from_rgb(186, 230, 253),
+                );
+                ui.painter().text(
+                    rect.center() + egui::vec2(0.0, 14.0),
+                    egui::Align2::CENTER_CENTER,
+                    "關閉獨立視窗或點右上角「收回預覽」即可恢復顯示",
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_rgb(148, 163, 184),
+                );
+            } else if *conn == ConnectionState::Connected {
                 if let Some(tex) = &self.preview_texture {
                     ui.painter().image(
                         tex.id(),
@@ -2509,34 +2685,48 @@ impl KinectTiltApp {
                     });
                 }
 
-                if !using_hw_depth && !using_ai_seg {
-                    ui.label(
-                        egui::RichText::new("先離席 1 秒點「擷取空白背景」，坐回畫面即可去背換背景")
+                let hint_text = if using_ai_seg && has_captured_bg {
+                    "✨ 目前啟用：AI + 空白背景「混合雙重校準去背」（效果最佳）"
+                } else if using_ai_seg {
+                    "🤖 目前啟用：AI 去背（建議離席 1 秒「擷取空白背景」升級為混合去背）"
+                } else if using_hw_depth && has_captured_bg {
+                    "✨ 目前啟用：Kinect 深度 + 空白背景混合去背"
+                } else {
+                    "先離席 1 秒點「擷取空白背景」，坐回畫面即可去背換背景"
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(hint_text)
                             .size(11.5)
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(if has_captured_bg {
-                                        "重新擷取空白背景"
-                                    } else {
-                                        "擷取空白背景"
-                                    })
-                                    .strong(),
-                                )
-                                .fill(egui::Color32::from_rgb(37, 99, 235)),
+                            .color(if (using_ai_seg || using_hw_depth) && has_captured_bg {
+                                egui::Color32::from_rgb(134, 239, 172)
+                            } else {
+                                egui::Color32::from_rgb(148, 163, 184)
+                            }),
+                    )
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(if has_captured_bg {
+                                    "重新擷取空白背景"
+                                } else {
+                                    "擷取空白背景"
+                                })
+                                .strong(),
                             )
-                            .clicked()
-                        {
-                            let _ = self.cmd_tx.send(WorkerCommand::CaptureBackground);
-                        }
-                        if has_captured_bg && ui.button("清除").clicked() {
-                            let _ = self.cmd_tx.send(WorkerCommand::ClearBackground);
-                        }
-                    });
-                }
+                            .fill(egui::Color32::from_rgb(37, 99, 235)),
+                        )
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::CaptureBackground);
+                    }
+                    if has_captured_bg && ui.button("清除").clicked() {
+                        let _ = self.cmd_tx.send(WorkerCommand::ClearBackground);
+                    }
+                });
 
                 if !bg_load_status.is_empty() {
                     ui.label(
@@ -3470,7 +3660,7 @@ impl eframe::App for KinectTiltApp {
 
         egui::SidePanel::right("control_panel")
             .resizable(false)
-            .exact_width(340.0)
+            .exact_width(430.0)
             .frame(
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(20, 23, 28))
@@ -3507,6 +3697,10 @@ impl eframe::App for KinectTiltApp {
             .show(ctx, |ui| {
                 self.ui_preview_panel(ui, &conn, &ai_live_status, &ai_logs);
             });
+
+        if self.detached_preview {
+            self.show_detached_preview_viewport(ctx, &conn);
+        }
     }
 
     /// 關閉視窗時先移除系統匣圖示、停止虛擬鏡頭再釋放攝影機，確保不遺留任何鎖定或殘留裝置

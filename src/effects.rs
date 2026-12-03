@@ -390,6 +390,59 @@ impl EffectsProcessor {
             let h = VCAM_HEIGHT;
             const R: usize = 3;
 
+            // 若同時有「空白參考背景」，執行混合雙重校準（消除 AI 背景誤判 + 修補衣物破洞）
+            let mut hybrid_mask_buf: Option<Vec<u8>> = None;
+            if let Some(ref_bg) = self.captured_bg.as_ref() {
+                // 估算背景區域（mask < 40）的平均亮度漂移，抵抗鏡頭自動曝光微調
+                let mut sum_dr = 0i64;
+                let mut sum_dg = 0i64;
+                let mut sum_db = 0i64;
+                let mut bg_cnt = 0i64;
+                for i in (0..(w * h)).step_by(4) {
+                    if mask[i] < 40 {
+                        let p = i * 4;
+                        sum_dr += rgba[p] as i64 - ref_bg[p] as i64;
+                        sum_dg += rgba[p + 1] as i64 - ref_bg[p + 1] as i64;
+                        sum_db += rgba[p + 2] as i64 - ref_bg[p + 2] as i64;
+                        bg_cnt += 1;
+                    }
+                }
+                let (bias_r, bias_g, bias_b) = if bg_cnt > 64 {
+                    (
+                        (sum_dr as f32 / bg_cnt as f32).clamp(-28.0, 28.0),
+                        (sum_dg as f32 / bg_cnt as f32).clamp(-28.0, 28.0),
+                        (sum_db as f32 / bg_cnt as f32).clamp(-28.0, 28.0),
+                    )
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+
+                let thresh = (settings.bg_threshold.clamp(0, 100) as f32 * 0.45).max(12.0);
+                let mut combined_vec = vec![0u8; w * h];
+                for i in 0..(w * h) {
+                    let p = i * 4;
+                    let dr = (rgba[p] as f32 - (ref_bg[p] as f32 + bias_r)).abs();
+                    let dg = (rgba[p + 1] as f32 - (ref_bg[p + 1] as f32 + bias_g)).abs();
+                    let db = (rgba[p + 2] as f32 - (ref_bg[p + 2] as f32 + bias_b)).abs();
+                    let dist = dr.max(dg).max(db) * 0.55 + ((dr + dg + db) * 0.3333) * 0.45;
+
+                    let ai_p = mask[i] as f32 / 255.0;
+                    let mut combined = ai_p;
+                    // 若與空白背景幾乎一致且非高信心人物核心，抑制 AI 背景誤判（如椅背/牆壁）
+                    if dist < thresh && ai_p < 0.88 {
+                        let bg_conf = ((dist - thresh * 0.40) / (thresh * 0.60)).clamp(0.0, 1.0);
+                        combined = ai_p * bg_conf;
+                    } else if dist > thresh * 1.45 && ai_p > 0.16 {
+                        // 人物輪廓附近與空白背景差異明顯時，適度補強前景避免破洞
+                        let fg_boost = ((dist - thresh) / 26.0).clamp(0.0, 0.94);
+                        combined = combined.max(fg_boost);
+                    }
+                    combined_vec[i] = (combined * 255.0).clamp(0.0, 255.0) as u8;
+                }
+                hybrid_mask_buf = Some(combined_vec);
+            }
+            let src_mask: &[u8] = hybrid_mask_buf.as_deref().unwrap_or(mask);
+
             // 1. 水平方向 7 像素平均模糊至 mask_blur_tmp
             for y in 0..h {
                 let row = y * w;
@@ -398,7 +451,7 @@ impl EffectsProcessor {
                     let x1 = (x + R).min(w - 1);
                     let mut sum = 0u32;
                     for xx in x0..=x1 {
-                        sum += mask[row + xx] as u32;
+                        sum += src_mask[row + xx] as u32;
                     }
                     self.mask_blur_tmp[row + x] = (sum / (x1 - x0 + 1) as u32) as u8;
                 }
