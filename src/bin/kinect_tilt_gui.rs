@@ -18,10 +18,10 @@ use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
 };
 use kinect_tilt::gestures::{
-    CustomPose, GestureAction, GestureRecognizer, GestureSettings, GridHandTarget,
-    GridSecondaryHandTarget, GridZoneRule, ParticleKind, ParticleSystem, SkeletonOverlayInput,
-    extract_pose_feature, project_joint_to_color_px, project_palm_to_color_px,
-    trigger_system_key_action,
+    CustomPose, CustomSystemEvent, GestureAction, GestureRecognizer, GestureSettings,
+    GridHandTarget, GridSecondaryHandTarget, GridZoneRule, ParticleKind, ParticleSystem,
+    SkeletonOverlayInput, extract_pose_feature, launch_custom_system_event,
+    project_joint_to_color_px, project_palm_to_color_px, trigger_system_key_action,
 };
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
@@ -481,8 +481,17 @@ fn update_skeleton_tracking_and_triggers(
             GestureAction::VolumeUp
             | GestureAction::VolumeDown
             | GestureAction::VolumeMute
-            | GestureAction::MediaPlayPause => {
+            | GestureAction::MediaPlayPause
+            | GestureAction::MediaNextTrack
+            | GestureAction::MediaPrevTrack
+            | GestureAction::Screenshot
+            | GestureAction::SpaceKey => {
                 trigger_system_key_action(action);
+            }
+            GestureAction::CustomSystemEvent(id) => {
+                if let Some(ev) = gestures.custom_system_events.iter().find(|e| e.id == id) {
+                    launch_custom_system_event(&ev.app_path);
+                }
             }
             GestureAction::ToggleAwayMask => {
                 let _ = ui_action_tx.send(TrayAction::ToggleAwayMask);
@@ -497,17 +506,14 @@ fn update_skeleton_tracking_and_triggers(
                 effects.style_filter = next_filter;
             }
         }
+        let action_label = action.label_with_custom(&gestures.custom_system_events);
         if let Ok(mut st) = shared.lock() {
-            st.last_gesture_event = format!("已觸發「{}」→ {}", g_name, action.label());
+            st.last_gesture_event = format!("已觸發「{}」→ {}", g_name, action_label);
             push_ai_log(
                 &mut st,
                 format!(
                     "【身體手勢】{} → {} ｜ 左肘:{:.0}° 右肘:{:.0}° 雙手距:{:.2}m",
-                    g_name,
-                    action.label(),
-                    left_elbow_deg,
-                    right_elbow_deg,
-                    hand_span_m
+                    g_name, action_label, left_elbow_deg, right_elbow_deg, hand_span_m
                 ),
             );
         }
@@ -1334,10 +1340,13 @@ struct KinectTiltApp {
     new_grid_hand_b: GridSecondaryHandTarget,
     new_grid_hold_secs: f32,
     new_grid_action: GestureAction,
+    new_sys_event_name: String,
+    new_sys_event_app: String,
     launch_on_startup: bool,
     autostart_status: String,
     detached_preview: bool,
     detached_always_on_top: bool,
+    detached_size: egui::Vec2,
 }
 
 impl KinectTiltApp {
@@ -1405,10 +1414,13 @@ impl KinectTiltApp {
             new_grid_hand_b: GridSecondaryHandTarget::RightHand,
             new_grid_hold_secs: 2.0,
             new_grid_action: GestureAction::Particles(ParticleKind::Heart),
+            new_sys_event_name: "開啟計算機".to_string(),
+            new_sys_event_app: "calc.exe".to_string(),
             launch_on_startup,
             autostart_status: String::new(),
             detached_preview: false,
             detached_always_on_top: true,
+            detached_size: egui::vec2(480.0, 360.0),
         }
     }
 
@@ -1608,7 +1620,7 @@ impl KinectTiltApp {
         let viewport_id = egui::ViewportId::from_hash_of("kinect_detached_preview");
         let mut builder = egui::ViewportBuilder::default()
             .with_title("Kinect 360 預覽")
-            .with_inner_size([480.0, 360.0])
+            .with_inner_size(self.detached_size)
             .with_min_inner_size([200.0, 150.0])
             .with_decorations(false)
             .with_resizable(true);
@@ -1618,19 +1630,32 @@ impl KinectTiltApp {
 
         let mut close_now = false;
         let mut toggle_top = false;
+        let mut new_size = self.detached_size;
 
         ctx.show_viewport_immediate(viewport_id, builder, |vctx, _class| {
             if vctx.input(|i| i.viewport().close_requested()) {
                 close_now = true;
                 return;
             }
+            if let Some(rect) = vctx.input(|i| i.viewport().inner_rect) {
+                if rect.width() >= 200.0 && rect.height() >= 150.0 {
+                    new_size = rect.size();
+                }
+            }
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(vctx, |ui| {
                     let avail = ui.available_rect_before_wrap();
+                    let resize_zone = egui::Rect::from_min_max(
+                        avail.max - egui::vec2(28.0, 28.0),
+                        avail.max,
+                    );
                     let drag_resp = ui.allocate_rect(avail, egui::Sense::drag());
-                    if drag_resp.drag_started() {
+                    let pointer_in_resize = vctx
+                        .pointer_interact_pos()
+                        .is_some_and(|p| resize_zone.contains(p));
+                    if drag_resp.drag_started() && !pointer_in_resize {
                         vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
 
@@ -1699,25 +1724,33 @@ impl KinectTiltApp {
                                 });
                         });
 
-                    // 右下角縮放拖曳手把（無邊框視窗也能輕鬆調整大小）
+                    // 右下角縮放拖曳手把（直接透過 InnerSize 調整無邊框視窗大小）
                     egui::Area::new(egui::Id::new("detached_preview_resize"))
                         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-2.0, -2.0))
                         .show(vctx, |ui| {
                             let (grip_rect, grip_resp) = ui.allocate_exact_size(
-                                egui::vec2(18.0, 18.0),
+                                egui::vec2(24.0, 24.0),
                                 egui::Sense::drag(),
                             );
+                            if grip_resp.hovered() || grip_resp.dragged() {
+                                vctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                            }
                             ui.painter().text(
                                 grip_rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 "↘",
-                                egui::FontId::proportional(13.0),
-                                egui::Color32::from_rgba_unmultiplied(226, 232, 240, 180),
+                                egui::FontId::proportional(15.0),
+                                egui::Color32::from_rgba_unmultiplied(226, 232, 240, 210),
                             );
-                            if grip_resp.drag_started() {
-                                vctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(
-                                    egui::ResizeDirection::SouthEast,
-                                ));
+                            if grip_resp.dragged() {
+                                let delta = grip_resp.drag_delta();
+                                if delta != egui::Vec2::ZERO {
+                                    new_size.x = (new_size.x + delta.x).clamp(200.0, 1920.0);
+                                    new_size.y = (new_size.y + delta.y).clamp(150.0, 1080.0);
+                                    vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                        new_size,
+                                    ));
+                                }
                             }
                         });
                 });
@@ -1735,6 +1768,7 @@ impl KinectTiltApp {
             }
         });
 
+        self.detached_size = new_size;
         if toggle_top {
             self.detached_always_on_top = !self.detached_always_on_top;
         }
@@ -3090,6 +3124,7 @@ impl KinectTiltApp {
         // --- 區塊 2：Kinect / AI 內建動態手勢綁定 ---
         let skeleton_ready = is_kinect || has_ai_pose;
         let mut gestures_changed = false;
+        let custom_events = self.config.gestures.custom_system_events.clone();
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(28, 32, 40))
             .corner_radius(egui::CornerRadius::same(8))
@@ -3137,66 +3172,77 @@ impl KinectTiltApp {
                         "gesture_clap",
                         "拍手：",
                         &mut self.config.gestures.on_clap,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_wave_right",
                         "右手揮手：",
                         &mut self.config.gestures.on_wave_right,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_wave_left",
                         "左手揮手：",
                         &mut self.config.gestures.on_wave_left,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_handsup",
                         "雙手舉高：",
                         &mut self.config.gestures.on_hands_up,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_hands_on_head",
                         "雙手碰頭：",
                         &mut self.config.gestures.on_hands_on_head,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_right_hand_head",
                         "右手碰頭：",
                         &mut self.config.gestures.on_right_hand_head,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_left_hand_head",
                         "左手碰頭：",
                         &mut self.config.gestures.on_left_hand_head,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_right_arm_90",
                         "右手高舉：",
                         &mut self.config.gestures.on_right_arm_90,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_left_arm_up",
                         "左手高舉：",
                         &mut self.config.gestures.on_left_arm_up,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_punch_right",
                         "右手出拳：",
                         &mut self.config.gestures.on_punch_right,
+                        &custom_events,
                     );
                     gestures_changed |= gesture_action_row(
                         ui,
                         "gesture_punch_left",
                         "左手出拳：",
                         &mut self.config.gestures.on_punch_left,
+                        &custom_events,
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -3371,6 +3417,7 @@ impl KinectTiltApp {
                         "grid_rule_action",
                         "對應特效：",
                         &mut self.new_grid_action,
+                        &custom_events,
                     );
 
                     if ui
@@ -3405,7 +3452,7 @@ impl KinectTiltApp {
                         } else {
                             format!("維持{:.1}秒", rule.hold_secs)
                         };
-                        let action_lbl = rule.action.label();
+                        let action_lbl = rule.action.label_with_custom(&custom_events);
                         self.config.gestures.grid_rules.push(rule);
                         gestures_changed = true;
                         if let Ok(mut st) = self.shared.lock() {
@@ -3426,6 +3473,7 @@ impl KinectTiltApp {
                             } else {
                                 format!("維持{:.1}秒", rule.hold_secs)
                             };
+                            let action_lbl = rule.action.label_with_custom(&custom_events);
                             let label = if rule.use_and {
                                 format!(
                                     "格{} · {} 且 格{} · {} [{}] → {}",
@@ -3434,7 +3482,7 @@ impl KinectTiltApp {
                                     rule.cell_b,
                                     rule.hand_b.label(),
                                     timing_tag,
-                                    rule.action.label()
+                                    action_lbl
                                 )
                             } else {
                                 format!(
@@ -3442,7 +3490,7 @@ impl KinectTiltApp {
                                     rule.cell,
                                     rule.hand.label(),
                                     timing_tag,
-                                    rule.action.label()
+                                    action_lbl
                                 )
                             };
                             ui.horizontal(|ui| {
@@ -3493,6 +3541,7 @@ impl KinectTiltApp {
                         "new_pose_action",
                         "觸發事件：",
                         &mut self.new_pose_action,
+                        &custom_events,
                     );
 
                     ui.add_space(4.0);
@@ -3524,7 +3573,11 @@ impl KinectTiltApp {
                         let mut remove_idx: Option<usize> = None;
                         for (idx, pose) in self.config.gestures.custom_poses.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                ui.label(format!("• {} → {}", pose.name, pose.action.label()));
+                                ui.label(format!(
+                                    "• {} → {}",
+                                    pose.name,
+                                    pose.action.label_with_custom(&custom_events)
+                                ));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -3543,30 +3596,156 @@ impl KinectTiltApp {
                 });
             });
 
+        ui.add_space(8.0);
+
+        // --- 區塊 4：自訂系統事件（設定名稱並選擇應用程式，可於上方各手勢／九宮格中選用） ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.strong(egui::RichText::new("自訂系統事件（開啟應用程式）").size(14.5));
+                ui.label(
+                    egui::RichText::new(
+                        "先輸入事件名稱並選擇應用程式，建立後即可於上方手勢或九宮格規則中選用",
+                    )
+                    .size(11.5)
+                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("事件名稱：");
+                    ui.add_sized(
+                        [ui.available_width(), 24.0],
+                        egui::TextEdit::singleline(&mut self.new_sys_event_name),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("應用程式：");
+                    if ui.button("📂 選擇程式...").clicked() {
+                        if let Some(path) = pick_app_file() {
+                            self.new_sys_event_app = path;
+                        }
+                    }
+                    ui.add_sized(
+                        [ui.available_width(), 24.0],
+                        egui::TextEdit::singleline(&mut self.new_sys_event_app),
+                    );
+                });
+
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::Button::new("➕ 新增自訂系統事件（立即加入選單）"),
+                    )
+                    .clicked()
+                {
+                    let name = self.new_sys_event_name.trim().to_string();
+                    let app_path = self.new_sys_event_app.trim().to_string();
+                    if !name.is_empty() && !app_path.is_empty() {
+                        let next_id = self
+                            .config
+                            .gestures
+                            .custom_system_events
+                            .iter()
+                            .map(|e| e.id)
+                            .max()
+                            .unwrap_or(0)
+                            + 1;
+                        self.config.gestures.custom_system_events.push(
+                            CustomSystemEvent {
+                                id: next_id,
+                                name: name.clone(),
+                                app_path,
+                            },
+                        );
+                        gestures_changed = true;
+                        if let Ok(mut st) = self.shared.lock() {
+                            st.last_gesture_event =
+                                format!("✓ 已新增自訂系統事件「{}」", name);
+                        }
+                    }
+                }
+
+                if !self.config.gestures.custom_system_events.is_empty() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    let mut del_sys_idx: Option<usize> = None;
+                    for (idx, ev) in self
+                        .config
+                        .gestures
+                        .custom_system_events
+                        .iter()
+                        .enumerate()
+                    {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("🗑 刪除").clicked() {
+                                del_sys_idx = Some(idx);
+                            }
+                            if ui
+                                .small_button("▶ 測試")
+                                .on_hover_text("立即試跑此應用程式")
+                                .clicked()
+                            {
+                                launch_custom_system_event(&ev.app_path);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{} → {}",
+                                        ev.name, ev.app_path
+                                    ))
+                                    .size(12.0),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                    if let Some(idx) = del_sys_idx {
+                        self.config.gestures.custom_system_events.remove(idx);
+                        gestures_changed = true;
+                    }
+                }
+            });
+
         if gestures_changed {
             self.sync_gestures();
         }
     }
 }
 
-/// 繪製單一「手勢名稱 + 觸發動作下拉選單」輔助列
+/// 繪製單一「手勢名稱 + 觸發動作下拉選單」輔助列（含預設特效、系統事件與自訂系統事件）
 fn gesture_action_row(
     ui: &mut egui::Ui,
     id_salt: &str,
     title: &str,
     action: &mut GestureAction,
+    custom_events: &[CustomSystemEvent],
 ) -> bool {
     let mut changed = false;
+    let selected_lbl = action.label_with_custom(custom_events);
     ui.horizontal(|ui| {
         ui.label(title);
         egui::ComboBox::from_id_salt(id_salt)
             .width(ui.available_width())
-            .selected_text(action.label())
+            .selected_text(selected_lbl)
             .show_ui(ui, |ui| {
                 for (opt, label) in GestureAction::all_with_labels() {
                     if ui.selectable_label(*action == *opt, *label).clicked() {
                         *action = *opt;
                         changed = true;
+                    }
+                }
+                if !custom_events.is_empty() {
+                    ui.separator();
+                    for ev in custom_events {
+                        let opt = GestureAction::CustomSystemEvent(ev.id);
+                        let lbl = format!("自訂系統：{}", ev.name);
+                        if ui.selectable_label(*action == opt, lbl).clicked() {
+                            *action = opt;
+                            changed = true;
+                        }
                     }
                 }
             });
@@ -3815,8 +3994,8 @@ impl eframe::App for KinectTiltApp {
     }
 }
 
-/// 呼叫 Windows 原生檔案選擇對話框挑選自訂背景圖片（PNG / JPG / BMP）
-fn pick_background_image_dialog() -> Option<String> {
+/// 呼叫 Windows 原生檔案選擇對話框（供選擇背景圖片/影片或應用程式）
+fn pick_file_dialog(filter_str: &str, title_str: &str) -> Option<String> {
     #[repr(C)]
     struct OpenFileNameW {
         l_struct_size: u32,
@@ -3849,10 +4028,8 @@ fn pick_background_image_dialog() -> Option<String> {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
     }
 
-    let filter: Vec<u16> = "圖片或影片 (*.png;*.jpg;*.bmp;*.mp4;*.mov;*.wmv)\0*.png;*.jpg;*.jpeg;*.bmp;*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv\0所有檔案 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "選擇自訂虛擬背景圖片或 MP4 影片\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let title: Vec<u16> = title_str.encode_utf16().collect();
     let mut file_buf = vec![0u16; 1024];
 
     // OFN_PATHMUSTEXIST (0x0800) | OFN_FILEMUSTEXIST (0x1000) | OFN_NOCHANGEDIR (0x0008)
@@ -3891,4 +4068,20 @@ fn pick_background_image_dialog() -> Option<String> {
         }
     }
     None
+}
+
+/// 呼叫 Windows 原生檔案選擇對話框挑選自訂背景圖片（PNG / JPG / BMP / MP4）
+fn pick_background_image_dialog() -> Option<String> {
+    pick_file_dialog(
+        "圖片或影片 (*.png;*.jpg;*.bmp;*.mp4;*.mov;*.wmv)\0*.png;*.jpg;*.jpeg;*.bmp;*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv\0所有檔案 (*.*)\0*.*\0\0",
+        "選擇自訂虛擬背景圖片或 MP4 影片\0",
+    )
+}
+
+/// 呼叫 Windows 原生檔案選擇對話框挑選要由自訂系統事件啟動的應用程式或捷徑
+fn pick_app_file() -> Option<String> {
+    pick_file_dialog(
+        "應用程式或捷徑 (*.exe;*.lnk;*.bat;*.cmd)\0*.exe;*.lnk;*.bat;*.cmd\0所有檔案 (*.*)\0*.*\0\0",
+        "選擇要啟動的應用程式或捷徑\0",
+    )
 }

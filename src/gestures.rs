@@ -23,7 +23,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-    VK_MEDIA_PLAY_PAUSE, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_SNAPSHOT, VK_SPACE,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::core::PCWSTR;
 
@@ -65,8 +66,13 @@ pub enum GestureAction {
     VolumeDown,
     VolumeMute,
     MediaPlayPause,
+    MediaNextTrack,
+    MediaPrevTrack,
+    Screenshot,
+    SpaceKey,
     ToggleAwayMask,
     NextStyleFilter,
+    CustomSystemEvent(u32),
 }
 
 impl GestureAction {
@@ -89,18 +95,36 @@ impl GestureAction {
             (GestureAction::VolumeDown, "系統：音量調小"),
             (GestureAction::VolumeMute, "系統：靜音切換"),
             (GestureAction::MediaPlayPause, "系統：播放 / 暫停"),
+            (GestureAction::MediaNextTrack, "系統：下一首"),
+            (GestureAction::MediaPrevTrack, "系統：上一首"),
+            (GestureAction::Screenshot, "系統：螢幕截圖 (PrtSc)"),
+            (GestureAction::SpaceKey, "系統：空白鍵 (簡報/暫停)"),
             (GestureAction::ToggleAwayMask, "鏡頭：切換暫離遮罩"),
             (GestureAction::NextStyleFilter, "鏡頭：切換下一個濾鏡"),
         ]
     }
 
-    /// 取得動作中文名稱
+    /// 取得動作中文名稱（若為自訂系統事件則回傳對應事件名稱）
     pub fn label(&self) -> &'static str {
-        Self::all_with_labels()
-            .iter()
-            .find(|(a, _)| a == self)
-            .map(|(_, l)| *l)
-            .unwrap_or("自訂動作")
+        match self {
+            GestureAction::CustomSystemEvent(_) => "自訂系統事件",
+            _ => Self::all_with_labels()
+                .iter()
+                .find(|(a, _)| a == self)
+                .map(|(_, l)| *l)
+                .unwrap_or("自訂動作"),
+        }
+    }
+
+    /// 取得動作完整顯示名稱（支援解析自訂系統事件名稱）
+    pub fn label_with_custom(&self, custom_events: &[CustomSystemEvent]) -> String {
+        if let GestureAction::CustomSystemEvent(id) = self {
+            if let Some(ev) = custom_events.iter().find(|e| e.id == *id) {
+                return format!("自訂系統：{}", ev.name);
+            }
+            return "自訂系統：(已刪除)".to_string();
+        }
+        self.label().to_string()
     }
 }
 
@@ -197,6 +221,14 @@ pub struct GridZoneRule {
     pub action: GestureAction,
 }
 
+/// 使用者自訂的系統事件（指定事件名稱與要開啟的應用程式／捷徑路徑）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomSystemEvent {
+    pub id: u32,
+    pub name: String,
+    pub app_path: String,
+}
+
 /// 內建動態手勢綁定設定
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -216,6 +248,7 @@ pub struct GestureSettings {
     pub on_punch_left: GestureAction,
     pub custom_poses: Vec<CustomPose>,
     pub grid_rules: Vec<GridZoneRule>,
+    pub custom_system_events: Vec<CustomSystemEvent>,
 }
 
 impl Default for GestureSettings {
@@ -235,6 +268,7 @@ impl Default for GestureSettings {
             on_punch_left: GestureAction::None,
             custom_poses: Vec::new(),
             grid_rules: Vec::new(),
+            custom_system_events: Vec::new(),
         }
     }
 }
@@ -316,17 +350,38 @@ fn check_hold_with_grace(
     false
 }
 
-/// 執行系統媒體／音量控制熱鍵（透過 Win32 `SendInput`）
+/// 執行系統媒體／音量／快捷鍵控制（透過 Win32 `SendInput`）
 pub fn trigger_system_key_action(action: GestureAction) {
     let (vk, repeat) = match action {
         GestureAction::VolumeUp => (VK_VOLUME_UP, 2),
         GestureAction::VolumeDown => (VK_VOLUME_DOWN, 2),
         GestureAction::VolumeMute => (VK_VOLUME_MUTE, 1),
         GestureAction::MediaPlayPause => (VK_MEDIA_PLAY_PAUSE, 1),
+        GestureAction::MediaNextTrack => (VK_MEDIA_NEXT_TRACK, 1),
+        GestureAction::MediaPrevTrack => (VK_MEDIA_PREV_TRACK, 1),
+        GestureAction::Screenshot => (VK_SNAPSHOT, 1),
+        GestureAction::SpaceKey => (VK_SPACE, 1),
         _ => return,
     };
     for _ in 0..repeat {
         send_virtual_key(vk);
+    }
+}
+
+/// 啟動使用者自訂系統事件所綁定的應用程式或捷徑（不顯示黑色命令列視窗）
+pub fn launch_custom_system_event(app_path: &str) {
+    let trimmed = app_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }
 
