@@ -22,6 +22,7 @@ pub enum Builtin3DModelKind {
     #[default]
     CyberGuardian,
     GundamStyle,
+    Kenshiro,
     ClassicMecha,
 }
 
@@ -31,6 +32,7 @@ impl Builtin3DModelKind {
         &[
             (Builtin3DModelKind::CyberGuardian, "✨ 高精細 3D 賽博守護者"),
             (Builtin3DModelKind::GundamStyle, "🛡️ 高精細 3D 蒼穹鋼彈機甲"),
+            (Builtin3DModelKind::Kenshiro, "👊 高精細 3D 北斗神拳·拳四郎"),
             (Builtin3DModelKind::ClassicMecha, "🤖 經典 3D 方塊機甲"),
         ]
     }
@@ -658,6 +660,9 @@ impl Avatar3DRenderer {
             }
             Builtin3DModelKind::GundamStyle => {
                 Self::build_builtin_gundam_model(device, mat_layout, white_view, sampler)
+            }
+            Builtin3DModelKind::Kenshiro => {
+                Self::build_builtin_kenshiro_model(device, mat_layout, white_view, sampler)
             }
             Builtin3DModelKind::ClassicMecha => {
                 Self::build_builtin_mecha_model(device, mat_layout, white_view, sampler)
@@ -1974,6 +1979,144 @@ impl Avatar3DRenderer {
         )
     }
 
+    /// 建構內建高精細 3D 角色：👊 北斗神拳·拳四郎（刺蝟短髮、濃眉、胸口北斗七星傷痕、敞開藍背心、左肩三尖刺護肩與露指戰術拳套）
+    fn build_builtin_kenshiro_model(
+        device: &wgpu::Device,
+        mat_layout: &wgpu::BindGroupLayout,
+        white_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> GpuModel {
+        let (nodes, topo_order, rest_world_mats, rest_world_rots, skin_joints, inverse_bind_matrices) =
+            Self::build_standard_15_bone_rig();
+
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+
+        let skin_tan = [0.85, 0.65, 0.51, 1.0];
+        let hair_dark = [0.11, 0.11, 0.14, 1.0];
+        let vest_blue = [0.15, 0.25, 0.45, 1.0];
+        let leather_brown = [0.30, 0.18, 0.12, 1.0];
+        let glove_dark = [0.16, 0.14, 0.17, 1.0];
+        let scar_red = [0.64, 0.16, 0.19, 1.0];
+        let silver_stud = [0.80, 0.84, 0.90, 1.0];
+        let brass_gold = [0.90, 0.72, 0.24, 1.0];
+        let denim_navy = [0.14, 0.18, 0.28, 1.0];
+        let eye_white = [0.95, 0.96, 0.98, 1.0];
+
+        // 1. 骨盆皮革寬腰帶、黃銅扣與健碩腹肌（hips=0, spine=1）
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 0, Vec3::ZERO, Vec3::new(0.140, 0.085, 0.105), 16, 10, denim_navy);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 0, Vec3::new(0.0, 0.045, 0.0), Vec3::new(0.145, 0.032, 0.108), leather_brown);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 0, Vec3::new(0.0, 0.045, 0.112), Vec3::new(0.042, 0.036, 0.012), brass_gold);
+        // 腹肌塊狀刻畫
+        Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 1, Vec3::new(0.0, -0.02, 0.0), Vec3::new(0.0, 0.18, 0.0), 0.115, 0.140, 16, skin_tan);
+        for row in [0.02f32, 0.08, 0.14] {
+            for side in [-1.0f32, 1.0] {
+                Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 1, Vec3::new(side * 0.038, row, 0.095), Vec3::new(0.034, 0.024, 0.022), 10, 8, skin_tan);
+            }
+        }
+
+        // 2. 壯碩胸膛、北斗七星七道傷痕與敞開式無袖藍皮背心（chest=2, neck=3）
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(0.0, 0.06, 0.005), Vec3::new(0.182, 0.135, 0.122), 20, 12, skin_tan);
+        // 北斗七星傷痕（4 顆勺身 + 3 顆勺柄）
+        let scars: &[(f32, f32, f32)] = &[
+            (-0.055, 0.105, 0.120),
+            (-0.010, 0.100, 0.126),
+            (-0.052, 0.060, 0.124),
+            (-0.008, 0.058, 0.128),
+            (0.035, 0.035, 0.125),
+            (0.065, 0.005, 0.118),
+            (0.082, -0.030, 0.110),
+        ];
+        for &(sx, sy, sz) in scars {
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(sx, sy, sz), Vec3::new(0.012, 0.012, 0.009), 8, 6, scar_red);
+        }
+        // 敞開無袖藍背心（左右前片、背部、翻領與銀色鉚釘）
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(0.0, 0.055, -0.045), Vec3::new(0.186, 0.132, 0.075), vest_blue);
+        for side in [-1.0f32, 1.0] {
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.135, 0.055, 0.035), Vec3::new(0.058, 0.128, 0.095), vest_blue);
+            // 立領與翻領
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.095, 0.155, 0.045), Vec3::new(0.032, 0.042, 0.078), vest_blue);
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.115, 0.125, 0.120), Vec3::new(0.011, 0.011, 0.011), 8, 6, silver_stud);
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.115, 0.065, 0.126), Vec3::new(0.011, 0.011, 0.011), 8, 6, silver_stud);
+        }
+        // 粗壯頸部與斜方肌
+        Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 3, Vec3::new(0.0, -0.02, 0.0), Vec3::new(0.0, 0.09, 0.0), 0.062, 0.054, 14, skin_tan);
+
+        // 3. 拳四郎頭部：剛毅臉龐、濃眉銳眼與刺蝟短髮（head=4，自動拆出支援保留真人頭部模式）
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.105, 0.005), Vec3::new(0.105, 0.122, 0.112), 20, 14, skin_tan);
+        // 剛毅下顎與鼻子
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.038, 0.035), Vec3::new(0.065, 0.038, 0.075), skin_tan);
+        Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.105, 0.105), Vec3::new(0.0, 0.072, 0.124), 0.010, 0.014, 8, skin_tan);
+        // 濃眉與銳利雙眼
+        for side in [-1.0f32, 1.0] {
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.038, 0.108, 0.108), Vec3::new(0.018, 0.009, 0.008), 10, 6, eye_white);
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.038, 0.108, 0.115), Vec3::new(0.009, 0.008, 0.006), 8, 6, hair_dark);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.016, 0.125, 0.114), Vec3::new(side * 0.062, 0.138, 0.102), 0.009, 0.007, 8, hair_dark);
+        }
+        // 濃密刺蝟短髮（頭頂與後腦髮束）
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.145, -0.018), Vec3::new(0.115, 0.095, 0.118), 18, 12, hair_dark);
+        for (sx, sy, sz, tx, ty, tz) in [
+            (0.0, 0.21, 0.02, 0.0, 0.29, -0.01),
+            (-0.055, 0.19, 0.02, -0.105, 0.26, -0.02),
+            (0.055, 0.19, 0.02, 0.105, 0.26, -0.02),
+            (-0.085, 0.15, -0.01, -0.135, 0.19, -0.05),
+            (0.085, 0.15, -0.01, 0.135, 0.19, -0.05),
+            (-0.04, 0.17, 0.06, -0.06, 0.23, 0.08),
+            (0.04, 0.17, 0.06, 0.06, 0.23, 0.08),
+        ] {
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(sx, sy, sz), Vec3::new(tx, ty, tz), 0.036, 0.006, 10, hair_dark);
+        }
+
+        // 4. 雙臂（左肩標誌性三尖刺鋼藍護肩、右肩肌肉裸露、雙腕皮革護腕與露指拳套）
+        for (upper, lower, hand, side, has_pauldron) in
+            [(5usize, 6usize, 7usize, -1.0f32, true), (8, 9, 10, 1.0, false)]
+        {
+            if has_pauldron {
+                // 左肩藍黑皮革護肩＋三根銀色金屬尖刺
+                Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(-0.01, 0.02, 0.0), Vec3::new(0.086, 0.072, 0.086), 16, 10, vest_blue);
+                for (dx, dy, dz) in [(-0.04, 0.13, 0.02), (-0.09, 0.09, 0.0), (-0.04, 0.11, -0.04)] {
+                    Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(-0.01, 0.04, 0.0), Vec3::new(dx, dy, dz), 0.022, 0.004, 10, silver_stud);
+                }
+            } else {
+                // 右肩健碩三角肌
+                Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::ZERO, Vec3::new(0.068, 0.066, 0.068), 14, 10, skin_tan);
+            }
+            // 上臂二頭肌
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(0.0, -0.03, 0.0), Vec3::new(0.0, -0.24, 0.0), 0.056, 0.046, 14, skin_tan);
+            // 肘部與前臂＋深褐鉚釘護腕
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::ZERO, Vec3::new(0.046, 0.046, 0.046), 12, 8, skin_tan);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::new(0.0, -0.02, 0.0), Vec3::new(0.0, -0.12, 0.0), 0.048, 0.044, 14, skin_tan);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::new(0.0, -0.11, 0.0), Vec3::new(0.0, -0.23, 0.0), 0.048, 0.040, 14, leather_brown);
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::new(side * 0.042, -0.17, 0.0), Vec3::new(0.010, 0.010, 0.010), 8, 6, silver_stud);
+            // 露指格鬥拳套
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, hand, Vec3::new(0.0, -0.035, 0.0), Vec3::new(0.042, 0.046, 0.036), 12, 8, glove_dark);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, hand, Vec3::new(0.0, -0.065, 0.0), Vec3::new(0.0, -0.105, 0.008), 0.028, 0.020, 10, skin_tan);
+        }
+
+        // 5. 雙腿深藍長褲與皮革長靴（left: 11,12 | right: 13,14）
+        for (thigh, shin) in [(11usize, 12usize), (13, 14)] {
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, thigh, Vec3::new(0.0, -0.03, 0.0), Vec3::new(0.0, -0.39, 0.0), 0.072, 0.056, 14, denim_navy);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, shin, Vec3::new(0.0, -0.01, 0.0), Vec3::new(0.0, -0.20, 0.0), 0.056, 0.050, 14, denim_navy);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, shin, Vec3::new(0.0, -0.20, 0.0), Vec3::new(0.0, -0.41, 0.0), 0.054, 0.046, 14, leather_brown);
+        }
+
+        Self::finalize_builtin_gpu_model(
+            "高精細 3D 北斗神拳·拳四郎",
+            device,
+            mat_layout,
+            white_view,
+            sampler,
+            nodes,
+            topo_order,
+            rest_world_mats,
+            rest_world_rots,
+            skin_joints,
+            inverse_bind_matrices,
+            &verts,
+            &indices,
+        )
+    }
+
     /// 建構內建 15 骨骼經典 3D 方塊機甲人偶（支援完整手臂、肩膀、胸腹與頭部追蹤）
     fn build_builtin_mecha_model(
         device: &wgpu::Device,
@@ -2124,5 +2267,11 @@ mod tests {
             .render_rgba(&pose, Some("👍 按讚"), true, 1.15, 12.0, 0.8)
             .expect("gundam headless render failed");
         assert!(gundam_headless.chunks_exact(4).filter(|p| p[3] > 0).count() > 300);
+
+        renderer.load_builtin_model(Builtin3DModelKind::Kenshiro);
+        let kenshiro_rgba = renderer
+            .render_rgba(&pose, Some("✊ 握拳"), false, 1.0, 0.0, 1.0)
+            .expect("kenshiro render failed");
+        assert!(kenshiro_rgba.chunks_exact(4).filter(|p| p[3] > 0).count() > 500);
     }
 }
