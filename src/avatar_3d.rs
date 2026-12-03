@@ -924,19 +924,23 @@ impl Avatar3DRenderer {
         pose: &AvatarPoseInput,
         hand_gesture: Option<&str>,
         hide_head: bool,
+        body_scale: f32,
+        body_y_offset_px: f32,
         time_sec: f32,
     ) -> Option<&[u8]> {
-        // 先計算動態相機距離（精準鎖定上半身構圖與肩寬比例）
+        // 先計算動態相機距離（精準鎖定上半身構圖與肩寬比例，並套用使用者「身體大小」微調）
         let target_scale = if pose.shoulder_width_px > 20.0 {
             (pose.shoulder_width_px / 145.0).clamp(0.75, 1.38)
         } else {
             1.0
         };
         self.smooth_size_scale = self.smooth_size_scale * 0.85 + target_scale * 0.15;
-        let dyn_dist = self.model.camera_dist / self.smooth_size_scale;
+        let dyn_dist =
+            (self.model.camera_dist / self.smooth_size_scale) / body_scale.clamp(0.5, 2.0);
 
         // 1. 根據 2D 骨架關節計算每根人形骨骼的旋轉與根節點對齊位移
-        let local_overrides = self.compute_pose_overrides(pose, dyn_dist, time_sec);
+        let local_overrides =
+            self.compute_pose_overrides(pose, dyn_dist, body_y_offset_px, time_sec);
         let (world_mats, _) = Self::compute_world_transforms(
             &self.model.nodes,
             &self.model.topo_order,
@@ -1123,11 +1127,12 @@ impl Avatar3DRenderer {
         }
     }
 
-    /// 計算由 `AvatarPoseInput` 映射到 3D 骨骼的局部覆寫變換清單（精準對齊肩膀畫面位置）
+    /// 計算由 `AvatarPoseInput` 映射到 3D 骨骼的局部覆寫變換清單（精準對齊肩膀畫面位置並支援 Y 軸微調）
     fn compute_pose_overrides(
         &mut self,
         pose: &AvatarPoseInput,
         dyn_dist: f32,
+        body_y_offset_px: f32,
         time_sec: f32,
     ) -> Vec<Option<(Vec3, Quat)>> {
         let mut overrides = vec![None; self.model.nodes.len()];
@@ -1139,12 +1144,17 @@ impl Avatar3DRenderer {
         let visible_h = 2.0 * dyn_dist * 19.0_f32.to_radians().tan();
         let visible_w = visible_h * (VCAM_WIDTH as f32 / VCAM_HEIGHT as f32);
         let breath = (time_sec * 2.1).sin() * 0.005 * scale;
+        let user_dy_world = -(body_y_offset_px.clamp(-120.0, 120.0) / VCAM_HEIGHT as f32) * visible_h;
         let target_root = if let Some((sx, sy)) = pose.shoulder_center_px {
             let wx = ((sx - 320.0) / VCAM_WIDTH as f32) * visible_w * fz;
             let wy = ((255.0 - sy) / VCAM_HEIGHT as f32) * visible_h;
-            Vec3::new(wx.clamp(-0.45, 0.45), wy.clamp(-0.32, 0.32) + breath, 0.0)
+            Vec3::new(
+                wx.clamp(-0.45, 0.45),
+                wy.clamp(-0.32, 0.32) + user_dy_world + breath,
+                0.0,
+            )
         } else {
-            Vec3::new(0.0, breath, 0.0)
+            Vec3::new(0.0, user_dy_world + breath, 0.0)
         };
         self.smooth_root_offset = self.smooth_root_offset.lerp(target_root, 0.25);
 
@@ -2099,7 +2109,7 @@ mod tests {
             shoulder_width_px: 120.0,
         };
         let rgba = renderer
-            .render_rgba(&pose, Some("✌️ 剪刀手"), false, 0.5)
+            .render_rgba(&pose, Some("✌️ 剪刀手"), false, 1.0, 0.0, 0.5)
             .expect("render_rgba returned None");
         assert_eq!(rgba.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
         let non_transparent_pixels = rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
@@ -2111,7 +2121,7 @@ mod tests {
 
         renderer.load_builtin_model(Builtin3DModelKind::GundamStyle);
         let gundam_headless = renderer
-            .render_rgba(&pose, Some("👍 按讚"), true, 0.8)
+            .render_rgba(&pose, Some("👍 按讚"), true, 1.15, 12.0, 0.8)
             .expect("gundam headless render failed");
         assert!(gundam_headless.chunks_exact(4).filter(|p| p[3] > 0).count() > 300);
     }

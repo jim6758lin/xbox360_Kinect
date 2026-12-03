@@ -4303,6 +4303,38 @@ impl KinectTiltApp {
                         {
                             changed = true;
                         }
+                        ui.horizontal(|ui| {
+                            ui.label("身體大小：");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.config.avatar.body_3d_scale,
+                                        0.6..=1.8,
+                                    )
+                                    .step_by(0.05)
+                                    .suffix("x"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Y 軸微調：");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.config.avatar.body_3d_y_offset,
+                                        -120.0..=120.0,
+                                    )
+                                    .step_by(2.0)
+                                    .suffix(" px"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if ui.button("📂 載入 VRM / GLB 模型...").clicked() {

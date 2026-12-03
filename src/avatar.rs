@@ -180,6 +180,8 @@ pub struct AvatarSettings {
     pub vrm_model_path: String,
     pub builtin_3d_model: crate::avatar_3d::Builtin3DModelKind,
     pub keep_real_head_in_3d: bool,
+    pub body_3d_scale: f32,
+    pub body_3d_y_offset: f32,
     pub head_scale: f32,
     pub head_y_offset: f32,
     pub outfit_scale: f32,
@@ -198,6 +200,8 @@ impl Default for AvatarSettings {
             vrm_model_path: String::new(),
             builtin_3d_model: crate::avatar_3d::Builtin3DModelKind::CyberGuardian,
             keep_real_head_in_3d: false,
+            body_3d_scale: 1.0,
+            body_3d_y_offset: 0.0,
             head_scale: 1.0,
             head_y_offset: 0.0,
             outfit_scale: 1.0,
@@ -420,9 +424,14 @@ impl AvatarProcessor {
             if settings.full_body_avatar == FullBodyAvatarKind::Model3D {
                 self.avatar_fg_mask.fill(0);
                 if let Ok(renderer) = self.ensure_3d_renderer() {
-                    if let Some(frame3d) =
-                        renderer.render_rgba(&effective_pose, hand_gesture, keep_real_head, elapsed)
-                    {
+                    if let Some(frame3d) = renderer.render_rgba(
+                        &effective_pose,
+                        hand_gesture,
+                        keep_real_head,
+                        settings.body_3d_scale,
+                        settings.body_3d_y_offset,
+                        elapsed,
+                    ) {
                         crate::avatar_3d::composite_3d_rgba_over_frame(rgba, frame3d);
                     }
                 }

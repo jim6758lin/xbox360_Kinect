@@ -1120,14 +1120,18 @@ pub struct ParticleSystem {
     plaque_sprite: Option<Vec<u8>>,
     plaque_w: usize,
     plaque_h: usize,
+    glove_sprite: Vec<u8>,
+    glove_w: usize,
+    glove_h: usize,
     rng_seed: u64,
     last_tick: Instant,
 }
 
 impl ParticleSystem {
-    /// 建立新的粒子與特效系統，並預先點陣化「好棒棒~」書法字樣
+    /// 建立新的粒子與特效系統，並預先點陣化「好棒棒~」書法字樣與載入去背拳擊手套貼圖
     pub fn new() -> Self {
         let (pw, ph, sprite) = rasterize_plaque_text("好棒棒~");
+        let (gw, gh, glove_sprite) = load_embedded_boxing_glove();
         Self {
             particles: Vec::new(),
             lightning: None,
@@ -1141,6 +1145,9 @@ impl ParticleSystem {
             plaque_sprite: sprite,
             plaque_w: pw,
             plaque_h: ph,
+            glove_sprite,
+            glove_w: gw,
+            glove_h: gh,
             rng_seed: 0x9E37_79B9_7F4A_7C15,
             last_tick: Instant::now(),
         }
@@ -1546,10 +1553,28 @@ impl ParticleSystem {
         let alpha = fade_in.min(fade_out);
 
         if let Some((lx, ly)) = gloves.left_pos {
-            draw_boxing_glove(rgba, lx, ly, true, alpha);
+            draw_boxing_glove(
+                rgba,
+                lx,
+                ly,
+                false,
+                alpha,
+                &self.glove_sprite,
+                self.glove_w,
+                self.glove_h,
+            );
         }
         if let Some((rx, ry)) = gloves.right_pos {
-            draw_boxing_glove(rgba, rx, ry, false, alpha);
+            draw_boxing_glove(
+                rgba,
+                rx,
+                ry,
+                true,
+                alpha,
+                &self.glove_sprite,
+                self.glove_w,
+                self.glove_h,
+            );
         }
     }
 
@@ -2435,75 +2460,62 @@ fn draw_basketball_hoop_front(
     );
 }
 
-/// 繪製單手紅色拳擊手套（含拇指墊、立體高光與白色護腕）
-fn draw_boxing_glove(rgba: &mut [u8], cx: f32, cy: f32, is_left: bool, alpha: f32) {
-    if alpha <= 0.01 {
+/// 載入內嵌的去背拳擊手套 RGBA PNG 貼圖（`assets/boxing_glove.png`）
+fn load_embedded_boxing_glove() -> (usize, usize, Vec<u8>) {
+    const GLOVE_PNG: &[u8] = include_bytes!("../assets/boxing_glove.png");
+    match image::load_from_memory(GLOVE_PNG) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+            (w, h, rgba.into_raw())
+        }
+        Err(_) => (0, 0, Vec::new()),
+    }
+}
+
+/// 繪製去背拳擊手套貼圖（支援水平翻轉為左／右手套，含透明混合）
+#[allow(clippy::too_many_arguments)]
+fn draw_boxing_glove(
+    rgba: &mut [u8],
+    cx: f32,
+    cy: f32,
+    flip_x: bool,
+    alpha: f32,
+    sprite: &[u8],
+    sw: usize,
+    sh: usize,
+) {
+    if alpha <= 0.01 || sw == 0 || sh == 0 || sprite.len() != sw * sh * 4 {
         return;
     }
-    let rx = 34.0_f32;
-    let ry = 38.0_f32;
-    let thumb_sign = if is_left { 1.0 } else { -1.0 };
+    let dst_w = 116.0_f32;
+    let dst_h = dst_w * (sh as f32 / sw as f32);
+    let x0 = (cx - dst_w * 0.5).floor() as i32;
+    let y0 = (cy - dst_h * 0.5).floor() as i32;
+    let x1 = (cx + dst_w * 0.5).ceil() as i32;
+    let y1 = (cy + dst_h * 0.5).ceil() as i32;
 
-    // 1. 畫拳套主體與拇指（逐像素橢圓混合）
-    let min_x = (cx - rx - 14.0).floor().max(0.0) as i32;
-    let max_x = (cx + rx + 14.0).ceil().min((VCAM_WIDTH - 1) as f32) as i32;
-    let min_y = (cy - ry - 6.0).floor().max(0.0) as i32;
-    let max_y = (cy + ry + 26.0).ceil().min((VCAM_HEIGHT - 1) as f32) as i32;
-
-    let thumb_cx = cx + thumb_sign * 27.0;
-    let thumb_cy = cy + 6.0;
-
-    for py in min_y..=max_y {
-        for px in min_x..=max_x {
-            let x = px as f32;
-            let y = py as f32;
-
-            // 主拳頭橢圓距離
-            let nx = (x - cx) / rx;
-            let ny = (y - (cy - 4.0)) / ry;
-            let d_main = (nx * nx + ny * ny).sqrt();
-
-            // 拇指橢圓距離
-            let tx = (x - thumb_cx) / 14.0;
-            let ty = (y - thumb_cy) / 18.0;
-            let d_thumb = (tx * tx + ty * ty).sqrt();
-
-            // 白色護腕區域（下方矩形帶圓角感）
-            let in_cuff = (x - cx).abs() <= 23.0 && y >= cy + 24.0 && y <= cy + 46.0;
-            let in_cuff_border = (x - cx).abs() <= 24.5 && y >= cy + 23.0 && y <= cy + 47.5;
-
-            let (r, g, b, local_a) = if d_main <= 1.0 || d_thumb <= 1.0 {
-                let d_min = d_main.min(d_thumb);
-                if d_min > 0.90 {
-                    // 深紅黑外框
-                    (85.0, 10.0, 14.0, 0.95)
-                } else {
-                    // 立體高光（偏左上方）
-                    let hl = ((-nx * 0.55 - ny * 0.65 + 0.35).clamp(0.0, 1.0)).powf(2.0);
-                    let rr = (212.0 + hl * 43.0).min(255.0);
-                    let gg = (24.0 + hl * 125.0).min(255.0);
-                    let bb = (32.0 + hl * 125.0).min(255.0);
-                    (rr, gg, bb, 0.94)
-                }
-            } else if in_cuff {
-                if y <= cy + 28.0 {
-                    // 護腕上方金色飾條
-                    (245.0, 185.0, 45.0, 0.95)
-                } else {
-                    (238.0, 242.0, 248.0, 0.95)
-                }
-            } else if in_cuff_border {
-                (70.0, 75.0, 88.0, 0.92)
-            } else {
+    for py in y0.max(0)..=y1.min(VCAM_HEIGHT as i32 - 1) {
+        let v = ((py as f32 - (cy - dst_h * 0.5)) / dst_h).clamp(0.0, 1.0);
+        let sy = ((v * (sh - 1) as f32).round() as usize).min(sh - 1);
+        for px in x0.max(0)..=x1.min(VCAM_WIDTH as i32 - 1) {
+            let mut u = ((px as f32 - (cx - dst_w * 0.5)) / dst_w).clamp(0.0, 1.0);
+            if flip_x {
+                u = 1.0 - u;
+            }
+            let sx = ((u * (sw - 1) as f32).round() as usize).min(sw - 1);
+            let si = (sy * sw + sx) * 4;
+            let sa = sprite[si + 3];
+            if sa < 6 {
                 continue;
-            };
-
-            let a = (local_a * alpha).clamp(0.0, 1.0);
-            let idx = (py as usize * VCAM_WIDTH + px as usize) * 4;
-            rgba[idx] = (rgba[idx] as f32 * (1.0 - a) + r * a) as u8;
-            rgba[idx + 1] = (rgba[idx + 1] as f32 * (1.0 - a) + g * a) as u8;
-            rgba[idx + 2] = (rgba[idx + 2] as f32 * (1.0 - a) + b * a) as u8;
-            rgba[idx + 3] = 255;
+            }
+            let a = (sa as f32 / 255.0) * alpha;
+            let inv = 1.0 - a;
+            let di = (py as usize * VCAM_WIDTH + px as usize) * 4;
+            rgba[di] = (rgba[di] as f32 * inv + sprite[si] as f32 * a) as u8;
+            rgba[di + 1] = (rgba[di + 1] as f32 * inv + sprite[si + 1] as f32 * a) as u8;
+            rgba[di + 2] = (rgba[di + 2] as f32 * inv + sprite[si + 2] as f32 * a) as u8;
+            rgba[di + 3] = 255;
         }
     }
 }
