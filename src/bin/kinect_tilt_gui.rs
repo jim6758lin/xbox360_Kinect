@@ -1112,6 +1112,14 @@ fn spawn_capture_worker(
                             );
                         }
                     }
+                    avatar_processor.set_face_bounds(latest_face_expr.as_ref().map(|fe| {
+                        (
+                            fe.face_center_px,
+                            fe.face_rx_px,
+                            fe.face_ry_px,
+                            fe.chin_y_px,
+                        )
+                    }));
 
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
 

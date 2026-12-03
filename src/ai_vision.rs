@@ -27,7 +27,7 @@ const FACE_W: usize = 256;
 const FACE_H: usize = 256;
 const KINECT_FOCAL_PX: f32 = 531.15;
 
-/// MediaPipe 478 點臉部關鍵點表情分析結果（左／右眼開合、張嘴、微笑與挑眉）
+/// MediaPipe 478 點臉部關鍵點表情分析結果（左／右眼開合、張嘴、微笑、挑眉與精準臉部範圍）
 #[derive(Debug, Clone)]
 pub struct FaceExpressionAnalysis {
     pub expression_name: &'static str,
@@ -37,6 +37,14 @@ pub struct FaceExpressionAnalysis {
     pub smile_ratio: f32,
     pub brow_raise: f32,
     pub confidence: f32,
+    /// 臉部幾何中心（640×480 像素座標，取自額頭與下巴／左右臉頰中點）
+    pub face_center_px: (f32, f32),
+    /// 建議頭部裁切水平半徑（含雙耳與側髮）
+    pub face_rx_px: f32,
+    /// 建議頭部裁切垂直半徑（含頭頂與下巴）
+    pub face_ry_px: f32,
+    /// 下巴底端 Y 座標（640×480 像素座標）
+    pub chin_y_px: f32,
 }
 
 /// 21 點手部骨架分析結果（含 5 指關節彎曲角度、指尖到手腕距離與辨識手勢）
@@ -698,6 +706,23 @@ impl AiVisionEngine {
             "😐 自然神情"
         };
 
+        let px_scale = box_size / FACE_W as f32;
+        let to_screen = |idx: usize| -> (f32, f32) {
+            let p = pt2(idx);
+            (x0 + p[0] * px_scale, y0 + p[1] * px_scale)
+        };
+        let forehead = to_screen(10);
+        let chin = to_screen(152);
+        let left_cheek = to_screen(234);
+        let right_cheek = to_screen(454);
+        let face_center_px = (
+            (left_cheek.0 + right_cheek.0) * 0.5,
+            (forehead.1 + chin.1) * 0.5,
+        );
+        let face_rx_px = ((right_cheek.0 - left_cheek.0).abs() * 0.5 * 1.24).clamp(32.0, 140.0);
+        let face_ry_px = ((chin.1 - forehead.1).abs() * 0.5 * 1.28).clamp(44.0, 175.0);
+        let chin_y_px = chin.1;
+
         Some(FaceExpressionAnalysis {
             expression_name,
             left_eye_open,
@@ -706,6 +731,10 @@ impl AiVisionEngine {
             smile_ratio,
             brow_raise,
             confidence,
+            face_center_px,
+            face_rx_px,
+            face_ry_px,
+            chin_y_px,
         })
     }
 }

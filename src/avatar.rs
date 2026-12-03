@@ -233,6 +233,7 @@ pub struct AvatarProcessor {
     avatar_fg_mask: Vec<u8>,
     has_avatar_fg_mask: bool,
     last_rendered_pose: Option<AvatarPoseInput>,
+    smooth_face_bounds: Option<((f32, f32), f32, f32, f32)>,
     renderer_3d: Option<crate::avatar_3d::Avatar3DRenderer>,
     renderer_3d_failed: bool,
 }
@@ -257,6 +258,7 @@ impl AvatarProcessor {
             avatar_fg_mask: vec![0u8; VCAM_WIDTH * VCAM_HEIGHT],
             has_avatar_fg_mask: false,
             last_rendered_pose: None,
+            smooth_face_bounds: None,
             renderer_3d: None,
             renderer_3d_failed: false,
         }
@@ -274,6 +276,22 @@ impl AvatarProcessor {
     /// 取得目前啟用全身虛擬角色（或頭套＋換裝聯動替身）的實際畫面關節座標（供光劍／拳套／波動氣功／籃球對齊手部）
     pub fn active_skeleton_pose(&self) -> Option<AvatarPoseInput> {
         self.last_rendered_pose
+    }
+
+    /// 更新由 MediaPipe 478 點臉部模型算出的精準臉部中心、半徑與下巴 Y 座標（供「保留本人真實頭部」完整保留下巴與嘴巴）
+    pub fn set_face_bounds(
+        &mut self,
+        bounds: Option<((f32, f32), f32, f32, f32)>,
+    ) {
+        self.smooth_face_bounds = match (self.smooth_face_bounds, bounds) {
+            (Some((pc, prx, pry, pchin)), Some((nc, nrx, nry, nchin))) => Some((
+                (pc.0 * 0.45 + nc.0 * 0.55, pc.1 * 0.45 + nc.1 * 0.55),
+                prx * 0.45 + nrx * 0.55,
+                pry * 0.45 + nry * 0.55,
+                pchin * 0.45 + nchin * 0.55,
+            )),
+            (_, b) => b,
+        };
     }
 
     /// 取得或延遲初始化 3D VRM/GLB `wgpu` 離線渲染器
@@ -448,17 +466,27 @@ impl AvatarProcessor {
                     self.last_rendered_pose = Some(effective_pose);
                 }
                 if keep_real_head {
-                    let head_center = self
-                        .smooth_head
-                        .or(effective_pose.head_px)
-                        .unwrap_or((320.0, 165.0));
-                    let head_rx =
-                        (self.smooth_shoulder_w * 0.44 * settings.head_scale.clamp(0.7, 1.6))
-                            .clamp(38.0, 120.0);
+                    let scale = settings.head_scale.clamp(0.7, 1.6);
                     let shoulder_y = effective_pose
                         .shoulder_center_px
                         .map(|s| s.1)
-                        .unwrap_or(head_center.1 + head_rx * 1.45);
+                        .unwrap_or(280.0);
+                    let (head_center, head_rx, head_ry, chin_y) =
+                        if let Some((fc, frx, fry, fchin)) = self.smooth_face_bounds {
+                            (fc, frx * scale, fry * scale, fchin)
+                        } else {
+                            let nose = self
+                                .smooth_head
+                                .or(effective_pose.head_px)
+                                .unwrap_or((320.0, 165.0));
+                            let rx = (self.smooth_shoulder_w * 0.46 * scale).clamp(40.0, 125.0);
+                            (
+                                (nose.0, nose.1 + rx * 0.14),
+                                rx,
+                                (rx * 1.42).max(52.0),
+                                nose.1 + rx * 0.85,
+                            )
+                        };
                     composite_real_head_cutout(
                         rgba,
                         &self.src_copy,
@@ -466,6 +494,8 @@ impl AvatarProcessor {
                         &mut self.avatar_fg_mask,
                         head_center,
                         head_rx,
+                        head_ry,
+                        chin_y,
                         shoulder_y,
                     );
                 }
@@ -1700,7 +1730,8 @@ fn draw_oriented_glove(
     }
 }
 
-/// 將原始影像中的本人真實頭部＋脖子羽化裁切貼回無頭 3D 機甲領口之上（並同步寫入角色輪廓遮罩）
+/// 將原始影像中的本人真實頭部＋脖子羽化裁切貼回無頭 3D 機甲領口之上（優先使用 478 點臉部下巴座標，完整保留嘴巴與下巴）
+#[allow(clippy::too_many_arguments)]
 fn composite_real_head_cutout(
     dst_rgba: &mut [u8],
     real_rgba: &[u8],
@@ -1708,23 +1739,27 @@ fn composite_real_head_cutout(
     avatar_mask_out: &mut [u8],
     head_center: (f32, f32),
     rx: f32,
+    ry: f32,
+    chin_y: f32,
     shoulder_y: f32,
 ) {
     let cx = head_center.0;
-    let cy = head_center.1 - rx * 0.08;
-    let ry = (rx * 1.28).max(46.0);
-    let max_y = (shoulder_y + rx * 0.10).min((VCAM_HEIGHT - 1) as f32);
-    let min_x = (cx - rx * 1.15).floor().max(0.0) as usize;
-    let max_x = (cx + rx * 1.15).ceil().min((VCAM_WIDTH - 1) as f32) as usize;
+    let cy = head_center.1;
+    let fade_start_y = chin_y + 6.0;
+    let max_y = (chin_y + rx * 0.34)
+        .max(shoulder_y + rx * 0.12)
+        .min((VCAM_HEIGHT - 1) as f32);
+    let min_x = (cx - rx * 1.18).floor().max(0.0) as usize;
+    let max_x = (cx + rx * 1.18).ceil().min((VCAM_WIDTH - 1) as f32) as usize;
     let min_y = (cy - ry * 1.25).floor().max(0.0) as usize;
     let max_y_i = max_y.ceil().max(0.0).min((VCAM_HEIGHT - 1) as f32) as usize;
 
     let valid_mask = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT);
     for y in min_y..=max_y_i {
         let dy = (y as f32 - cy) / ry;
-        // 底部接近領口處略為收窄並羽化，讓真人頸部自然銜接 3D 機甲護頸
-        let neck_fade = if y as f32 > shoulder_y - rx * 0.25 {
-            ((max_y - y as f32) / (rx * 0.35)).clamp(0.0, 1.0)
+        // 僅在下巴以下才開始羽化收窄，確保嘴巴與下巴 100% 完整保留
+        let neck_fade = if y as f32 > fade_start_y {
+            ((max_y - y as f32) / (max_y - fade_start_y).max(12.0)).clamp(0.0, 1.0)
         } else {
             1.0
         };
