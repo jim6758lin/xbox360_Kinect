@@ -10,7 +10,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use kinect_tilt::ai_vision::{AiVisionEngine, HandAnalysis, compute_elbow_angles_deg};
+use kinect_tilt::ai_vision::{
+    AiVisionEngine, ArmPoseAnalysis, HandAnalysis, classify_arm_poses, compute_elbow_angles_deg,
+};
 use kinect_tilt::autostart::{is_autostart_enabled, set_autostart_enabled};
 use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
@@ -559,8 +561,10 @@ fn spawn_capture_worker(
         // 追蹤最新一幀投影至彩色影像像素的骨架關節座標（供長劍追蹤、投籃互動、手指關節 LOG 與落雷定位）
         let mut skeleton_overlay = SkeletonOverlayInput::default();
         let mut latest_head_x: f32 = 320.0;
-        let mut latest_elbow_angles: Option<(f32, f32)> = None;
+        let mut latest_arm_pose: Option<ArmPoseAnalysis> = None;
         let mut latest_hand_analysis: Option<HandAnalysis> = None;
+        let mut last_logged_arm_pose = String::new();
+        let mut last_arm_log_at = Instant::now() - Duration::from_secs(10);
         let mut last_logged_finger_gesture = String::new();
         let mut last_finger_log_at = Instant::now() - Duration::from_secs(10);
 
@@ -864,7 +868,7 @@ fn spawn_capture_worker(
                             let mirror = mirror_flag.load(Ordering::Relaxed);
                             latest_ai_skeleton = ai_engine.estimate_skeleton(&local_rgba, mirror);
                             if let Some(skel) = latest_ai_skeleton.as_ref() {
-                                latest_elbow_angles = Some(compute_elbow_angles_deg(skel));
+                                latest_arm_pose = Some(classify_arm_poses(skel));
                                 update_skeleton_tracking_and_triggers(
                                     skel,
                                     mirror,
@@ -879,12 +883,12 @@ fn spawn_capture_worker(
                                     &mut skeleton_overlay,
                                 );
                             } else {
-                                latest_elbow_angles = None;
+                                latest_arm_pose = None;
                                 skeleton_overlay = SkeletonOverlayInput::default();
                             }
                         } else {
                             latest_ai_skeleton = None;
-                            latest_elbow_angles = None;
+                            latest_arm_pose = None;
                             skeleton_overlay = SkeletonOverlayInput::default();
                         }
                     }
@@ -939,10 +943,35 @@ fn spawn_capture_worker(
                             st.fps = fps;
                         }
 
-                        // 更新即時骨架／手指關節遙測列與 LOG 紀錄
-                        let elbow_str = match latest_elbow_angles {
-                            Some((le, re)) => {
-                                format!("左肘:{:.0}° 右肘:{:.0}° 雙手距:{:.2}m", le, re, skeleton_overlay.hand_span_m)
+                        // 更新即時手臂／手指關節遙測列與 LOG 紀錄
+                        let elbow_str = match latest_arm_pose.as_ref() {
+                            Some(arm) => {
+                                if arm.summary != "自然垂放"
+                                    && (arm.summary != last_logged_arm_pose
+                                        || last_arm_log_at.elapsed() >= Duration::from_secs(2))
+                                {
+                                    last_logged_arm_pose = arm.summary.clone();
+                                    last_arm_log_at = Instant::now();
+                                    push_ai_log(
+                                        &mut st,
+                                        format!(
+                                            "【手臂姿勢】{} ｜ 左肘:{:.0}° 右肘:{:.0}° ｜ 頭距(L:{:.2}m R:{:.2}m) 雙手距:{:.2}m",
+                                            arm.summary,
+                                            arm.left_elbow_deg,
+                                            arm.right_elbow_deg,
+                                            arm.dist_left_head_m,
+                                            arm.dist_right_head_m,
+                                            arm.hand_span_m
+                                        ),
+                                    );
+                                }
+                                format!(
+                                    "手臂:[{}] 左肘:{:.0}° 右肘:{:.0}° 雙手距:{:.2}m",
+                                    arm.summary,
+                                    arm.left_elbow_deg,
+                                    arm.right_elbow_deg,
+                                    arm.hand_span_m
+                                )
                             }
                             None => "身體骨架: 未偵測".to_string(),
                         };
@@ -993,7 +1022,7 @@ fn spawn_capture_worker(
                 // 1. 處理手勢與自訂姿勢識別，並更新右手/頭部螢幕投影座標
                 if let Some(skel) = skel_opt.as_ref() {
                     let mirror = mirror_flag.load(Ordering::Relaxed);
-                    latest_elbow_angles = Some(compute_elbow_angles_deg(skel));
+                    latest_arm_pose = Some(classify_arm_poses(skel));
                     update_skeleton_tracking_and_triggers(
                         skel,
                         mirror,
@@ -1008,7 +1037,7 @@ fn spawn_capture_worker(
                         &mut skeleton_overlay,
                     );
                 } else {
-                    latest_elbow_angles = None;
+                    latest_arm_pose = None;
                     skeleton_overlay = SkeletonOverlayInput::default();
                 }
 

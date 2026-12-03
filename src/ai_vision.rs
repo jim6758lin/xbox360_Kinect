@@ -40,6 +40,17 @@ pub struct HandAnalysis {
     pub gesture_name: &'static str,
 }
 
+/// 雙手／手臂即時姿勢分析結果（高舉、90°、小於45°、碰頭與關節角度／距離）
+#[derive(Debug, Clone)]
+pub struct ArmPoseAnalysis {
+    pub left_elbow_deg: f32,
+    pub right_elbow_deg: f32,
+    pub dist_left_head_m: f32,
+    pub dist_right_head_m: f32,
+    pub hand_span_m: f32,
+    pub summary: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SegModelKind {
     ModNet,
@@ -495,6 +506,83 @@ pub fn compute_elbow_angles_deg(skel: &SkeletonSnapshot) -> (f32, f32) {
         [skel.hand_right.x, skel.hand_right.y, skel.hand_right.z],
     );
     (left, right)
+}
+
+/// 分析雙手臂與頭部相對姿勢（高舉、呈90°、小於45°、單／雙手碰頭等）
+pub fn classify_arm_poses(skel: &SkeletonSnapshot) -> ArmPoseAnalysis {
+    let (left_elbow_deg, right_elbow_deg) = compute_elbow_angles_deg(skel);
+    let head = [skel.head.x, skel.head.y, skel.head.z];
+    let lh = [skel.hand_left.x, skel.hand_left.y, skel.hand_left.z];
+    let rh = [skel.hand_right.x, skel.hand_right.y, skel.hand_right.z];
+    let dist_left_head_m = dist3(lh, head);
+    let dist_right_head_m = dist3(rh, head);
+    let hand_span_m = dist3(lh, rh);
+
+    let mut tags: Vec<&'static str> = Vec::new();
+
+    // 1. 大小臂夾角判斷（< 45° 與 ~90°）
+    let l_lt45 = left_elbow_deg < 45.0;
+    let r_lt45 = right_elbow_deg < 45.0;
+    if l_lt45 && r_lt45 {
+        tags.push("雙臂同時小於45°");
+    } else {
+        if l_lt45 {
+            tags.push("左臂小於45°");
+        }
+        if r_lt45 {
+            tags.push("右臂小於45°");
+        }
+    }
+
+    let l_90 = (62.0..=116.0).contains(&left_elbow_deg);
+    let r_90 = (62.0..=116.0).contains(&right_elbow_deg);
+    if l_90 && r_90 {
+        tags.push("雙臂同時呈90°");
+    } else {
+        if l_90 {
+            tags.push("左臂呈90°");
+        }
+        if r_90 {
+            tags.push("右臂呈90°");
+        }
+    }
+
+    // 2. 高舉判斷（手高於肩線）
+    let l_up = skel.hand_left.y > skel.shoulder_center.y + 0.06;
+    let r_up = skel.hand_right.y > skel.shoulder_center.y + 0.06;
+    if l_up && r_up {
+        tags.push("雙手同時高舉");
+    } else if l_up {
+        tags.push("左手高舉");
+    } else if r_up {
+        tags.push("右手高舉");
+    }
+
+    // 3. 手掌／拳頭碰頭判斷
+    let l_head = dist_left_head_m < 0.38 && skel.hand_left.y >= skel.shoulder_center.y;
+    let r_head = dist_right_head_m < 0.38 && skel.hand_right.y >= skel.shoulder_center.y;
+    if l_head && r_head {
+        tags.push("雙手同時碰頭");
+    } else if l_head {
+        tags.push("左手碰頭");
+    } else if r_head {
+        tags.push("右手碰頭");
+    }
+
+    let summary = if tags.is_empty() {
+        "自然垂放".to_string()
+    } else {
+        tags.join(" + ")
+    };
+
+    ArmPoseAnalysis {
+        left_elbow_deg,
+        right_elbow_deg,
+        dist_left_head_m,
+        dist_right_head_m,
+        hand_span_m,
+        summary,
+    }
 }
 
 #[inline]
