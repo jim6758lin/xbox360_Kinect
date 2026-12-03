@@ -27,9 +27,10 @@ const FRAME_DURATION_100NS: i64 = 333_333;
 #[implement(IBaseFilter, IAMFilterMiscFlags)]
 pub struct KinectDShowFilter {
     state: Mutex<FILTER_STATE>,
-    graph: Mutex<Option<IFilterGraph>>,
+    graph_raw: Mutex<usize>,
     clock: Mutex<Option<IReferenceClock>>,
     pin_slot: Mutex<Option<IPin>>,
+    alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     push_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -40,22 +41,24 @@ impl KinectDShowFilter {
         inc_object_count();
         Self {
             state: Mutex::new(State_Stopped),
-            graph: Mutex::new(None),
+            graph_raw: Mutex::new(0),
             clock: Mutex::new(None),
             pin_slot: Mutex::new(None),
+            alive: Arc::new(AtomicBool::new(true)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             push_thread: Mutex::new(None),
         }
     }
 
-    /// 取得或延遲建立唯一輸出 Capture Pin（以 `IBaseFilter` 弱參考或介面傳入）
+    /// 取得或延遲建立唯一輸出 Capture Pin（以非擁有 Filter 指標避免 COM 循環參考）
     fn get_or_create_pin(&self) -> IPin {
         let mut guard = self.pin_slot.lock().unwrap();
         if let Some(p) = guard.as_ref() {
             return p.clone();
         }
         let filter_iface: IBaseFilter = unsafe { self.cast().unwrap() };
-        let pin: IPin = KinectDShowPin::new(filter_iface).into();
+        let pin: IPin =
+            KinectDShowPin::new(filter_iface.as_raw() as usize, Arc::clone(&self.alive)).into();
         *guard = Some(pin.clone());
         pin
     }
@@ -165,6 +168,7 @@ impl KinectDShowFilter {
 
 impl Drop for KinectDShowFilter {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
         self.stop_push_thread();
         dec_object_count();
     }
@@ -223,6 +227,7 @@ impl IMediaFilter_Impl for KinectDShowFilter_Impl {
 
 impl IBaseFilter_Impl for KinectDShowFilter_Impl {
     fn EnumPins(&self) -> windows::core::Result<IEnumPins> {
+        dshow_log("KinectDShowFilter::EnumPins");
         let pin = self.get_or_create_pin();
         Ok(KinectEnumPins::new(vec![pin]).into())
     }
@@ -244,10 +249,13 @@ impl IBaseFilter_Impl for KinectDShowFilter_Impl {
         let name_w = to_wide_null(DSHOW_FRIENDLY_NAME);
         let copy_len = name_w.len().min(info.achName.len());
         info.achName[..copy_len].copy_from_slice(&name_w[..copy_len]);
-        let graph = self.graph.lock().unwrap().clone();
-        info.pGraph = match graph {
-            Some(g) => std::mem::ManuallyDrop::new(Some(g)),
-            None => std::mem::ManuallyDrop::new(None),
+        let raw = *self.graph_raw.lock().unwrap();
+        info.pGraph = if raw != 0 {
+            let ptr = raw as *mut std::ffi::c_void;
+            let borrowed = unsafe { IFilterGraph::from_raw_borrowed(&ptr) };
+            std::mem::ManuallyDrop::new(borrowed.cloned())
+        } else {
+            std::mem::ManuallyDrop::new(None)
         };
         Ok(())
     }
@@ -257,7 +265,8 @@ impl IBaseFilter_Impl for KinectDShowFilter_Impl {
         pgraph: Option<&IFilterGraph>,
         _pname: &PCWSTR,
     ) -> windows::core::Result<()> {
-        *self.graph.lock().unwrap() = pgraph.cloned();
+        // 依 DirectShow 規範僅保存非擁有指標，避免 Filter 與 FilterGraph 相互強參考
+        *self.graph_raw.lock().unwrap() = pgraph.map_or(0, |g| g.as_raw() as usize);
         Ok(())
     }
 

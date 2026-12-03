@@ -336,3 +336,134 @@ fn reg_set_sz(subkey: &str, value_name: Option<&str>, data: &str) -> bool {
     }
     st2.is_ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Media::DirectShow::{
+        AMPROPERTY_PIN_CATEGORY, IAMStreamConfig, IPin, VIDEO_STREAM_CONFIG_CAPS,
+    };
+    use windows::Win32::Media::KernelStreaming::IKsPropertySet;
+
+    /// 驗證 DirectShow Filter、Pin、IAMStreamConfig 與 IKsPropertySet 枚舉流程不崩潰
+    #[test]
+    fn test_dshow_filter_pin_capabilities() {
+        let filter: IBaseFilter = KinectDShowFilter::new().into();
+        let enum_pins = unsafe { filter.EnumPins().expect("EnumPins failed") };
+        let mut pins: [Option<IPin>; 1] = [None];
+        let mut fetched = 0u32;
+        let hr = unsafe { enum_pins.Next(&mut pins, Some(&mut fetched)) };
+        assert_eq!(hr, S_OK);
+        assert_eq!(fetched, 1);
+        let pin = pins[0].as_ref().unwrap();
+
+        let dir = unsafe { pin.QueryDirection().expect("QueryDirection failed") };
+        assert_eq!(dir, windows::Win32::Media::DirectShow::PINDIR_OUTPUT);
+
+        let ks: IKsPropertySet = pin.cast().expect("cast IKsPropertySet failed");
+        let mut cat = GUID::zeroed();
+        let mut ret = 0u32;
+        let ampropsetid_pin = GUID::from_u128(0x9b00_f101_1567_11d1_b3f1_00aa003761c5);
+        unsafe {
+            ks.Get(
+                &ampropsetid_pin,
+                AMPROPERTY_PIN_CATEGORY.0 as u32,
+                std::ptr::null(),
+                0,
+                &mut cat as *mut _ as *mut c_void,
+                std::mem::size_of::<GUID>() as u32,
+                &mut ret,
+            )
+            .expect("IKsPropertySet::Get failed");
+        }
+        assert_eq!(cat, PIN_CATEGORY_CAPTURE_GUID);
+
+        let cfg: IAMStreamConfig = pin.cast().expect("cast IAMStreamConfig failed");
+        let mut count = 0i32;
+        let mut size = 0i32;
+        unsafe {
+            cfg.GetNumberOfCapabilities(&mut count, &mut size)
+                .expect("GetNumberOfCapabilities failed");
+        }
+        assert_eq!(count, 1);
+        assert_eq!(size as usize, std::mem::size_of::<VIDEO_STREAM_CONFIG_CAPS>());
+
+        let mut mt_ptr = std::ptr::null_mut();
+        let mut caps = vec![0u8; size as usize];
+        unsafe {
+            cfg.GetStreamCaps(0, &mut mt_ptr, caps.as_mut_ptr())
+                .expect("GetStreamCaps failed");
+        }
+        assert!(!mt_ptr.is_null());
+
+        // 測試 QueryPinInfo / QueryFilterInfo / QueryId / EnumMediaTypes
+        let mut pinfo = windows::Win32::Media::DirectShow::PIN_INFO::default();
+        unsafe { pin.QueryPinInfo(&mut pinfo).expect("QueryPinInfo failed") };
+        let id = unsafe { pin.QueryId().expect("QueryId failed") };
+        assert!(!id.0.is_null());
+        let mut finfo = windows::Win32::Media::DirectShow::FILTER_INFO::default();
+        unsafe { filter.QueryFilterInfo(&mut finfo).expect("QueryFilterInfo failed") };
+        let emt = unsafe { pin.EnumMediaTypes().expect("EnumMediaTypes failed") };
+        let mut mts = [std::ptr::null_mut(); 1];
+        let mut m_fetched = 0u32;
+        let hr_mt = unsafe { emt.Next(&mut mts, Some(&mut m_fetched)) };
+        assert_eq!(hr_mt, S_OK);
+        assert_eq!(m_fetched, 1);
+    }
+
+    /// 驗證透過 COM `ICaptureGraphBuilder2::FindInterface`（模擬 Chrome DirectShow 枚舉）可取得 `IAMStreamConfig`
+    #[test]
+    fn test_capture_graph_builder_find_interface() {
+        use windows::Win32::Media::DirectShow::{
+            ICaptureGraphBuilder2, IFilterGraph2, IGraphBuilder,
+        };
+        use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_TYPE_VIDEO;
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        };
+
+        let clsid_capture_graph_builder2 = GUID::from_u128(0xBF87B6E1_8C27_11d0_B3F0_00AA003761C5);
+        let clsid_filter_graph = GUID::from_u128(0xe436ebb3_524f_11ce_9f53_0020af0ba770);
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let builder: ICaptureGraphBuilder2 = CoCreateInstance(
+                &clsid_capture_graph_builder2,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .expect("CoCreateInstance CaptureGraphBuilder2 failed");
+            let graph: IFilterGraph2 =
+                CoCreateInstance(&clsid_filter_graph, None, CLSCTX_INPROC_SERVER)
+                    .expect("CoCreateInstance FilterGraph failed");
+            let gb: IGraphBuilder = graph.cast().expect("cast IGraphBuilder failed");
+            builder
+                .SetFiltergraph(&gb)
+                .expect("SetFiltergraph failed");
+
+            let filter: IBaseFilter = KinectDShowFilter::new().into();
+            let name = to_wide_null("Kinect 360 DirectShow Cam");
+            graph
+                .AddFilter(&filter, PCWSTR(name.as_ptr()))
+                .expect("AddFilter failed");
+
+            let mut raw_cfg: *mut c_void = std::ptr::null_mut();
+            builder
+                .FindInterface(
+                    Some(&PIN_CATEGORY_CAPTURE_GUID),
+                    Some(&KSDATAFORMAT_TYPE_VIDEO),
+                    &filter,
+                    &IAMStreamConfig::IID,
+                    &mut raw_cfg,
+                )
+                .expect("FindInterface IAMStreamConfig failed");
+            assert!(!raw_cfg.is_null());
+            let cfg = IAMStreamConfig::from_raw(raw_cfg);
+            let mut count = 0i32;
+            let mut size = 0i32;
+            cfg.GetNumberOfCapabilities(&mut count, &mut size)
+                .expect("GetNumberOfCapabilities via FindInterface failed");
+            assert_eq!(count, 1);
+        }
+    }
+}

@@ -6,7 +6,8 @@ use crate::{
 };
 use kinect_vcam_ipc::{RGBA_FRAME_BYTES, VCAM_HEIGHT, VCAM_WIDTH};
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, E_POINTER, FALSE, S_FALSE, S_OK, TRUE};
 use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows::Win32::Media::DirectShow::{
@@ -106,17 +107,19 @@ fn is_supported_media_type(pmt: &AM_MEDIA_TYPE) -> bool {
 /// DirectShow 輸出擷取 Pin
 #[implement(IPin, IAMStreamConfig, IKsPropertySet)]
 pub struct KinectDShowPin {
-    filter: IBaseFilter,
+    filter_raw: usize,
+    filter_alive: Arc<AtomicBool>,
     connected_to: Mutex<Option<IPin>>,
     mem_input: Mutex<Option<IMemInputPin>>,
     allocator: Mutex<Option<IMemAllocator>>,
 }
 
 impl KinectDShowPin {
-    pub fn new(filter: IBaseFilter) -> Self {
+    pub fn new(filter_raw: usize, filter_alive: Arc<AtomicBool>) -> Self {
         inc_object_count();
         Self {
-            filter,
+            filter_raw,
+            filter_alive,
             connected_to: Mutex::new(None),
             mem_input: Mutex::new(None),
             allocator: Mutex::new(None),
@@ -250,7 +253,14 @@ impl IPin_Impl for KinectDShowPin_Impl {
             return Err(E_POINTER.into());
         }
         let info = unsafe { &mut *pinfo };
-        info.pFilter = std::mem::ManuallyDrop::new(Some(self.filter.clone()));
+        // 僅在 Filter 尚未卸載時透過非擁有指標借用並 AddRef，避免 COM 循環參考洩漏
+        info.pFilter = if self.filter_alive.load(Ordering::Acquire) && self.filter_raw != 0 {
+            let ptr = self.filter_raw as *mut c_void;
+            let borrowed = unsafe { IBaseFilter::from_raw_borrowed(&ptr) };
+            std::mem::ManuallyDrop::new(borrowed.cloned())
+        } else {
+            std::mem::ManuallyDrop::new(None)
+        };
         info.dir = PINDIR_OUTPUT;
         let name_w = to_wide_null("Capture");
         let n = name_w.len().min(info.achName.len());
@@ -344,6 +354,7 @@ impl IAMStreamConfig_Impl for KinectDShowPin_Impl {
         picount: *mut i32,
         pisize: *mut i32,
     ) -> windows::core::Result<()> {
+        dshow_log("KinectDShowPin::GetNumberOfCapabilities");
         if picount.is_null() || pisize.is_null() {
             return Err(E_POINTER.into());
         }
@@ -360,6 +371,7 @@ impl IAMStreamConfig_Impl for KinectDShowPin_Impl {
         ppmt: *mut *mut AM_MEDIA_TYPE,
         pscc: *mut u8,
     ) -> windows::core::Result<()> {
+        dshow_log(&format!("KinectDShowPin::GetStreamCaps idx={}", iindex));
         if iindex != 0 {
             return Err(S_FALSE.into());
         }
@@ -455,6 +467,7 @@ impl IKsPropertySet_Impl for KinectDShowPin_Impl {
         unsafe {
             *(ppropdata as *mut GUID) = PIN_CATEGORY_CAPTURE_GUID;
         }
+        dshow_log("KinectDShowPin::IKsPropertySet::Get PIN_CATEGORY_CAPTURE OK");
         Ok(())
     }
 

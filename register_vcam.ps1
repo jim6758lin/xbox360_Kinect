@@ -76,6 +76,24 @@ if ($srcDShowDll) {
     $dshowExit = $procDShow.ExitCode
 }
 
+# 4.5 清理舊版遺留的 KinectWebCam DirectShow Filter（避免 Chrome 枚舉時因舊版 .ax 崩潰導致所有攝影機消失）
+$legacyAx = Join-Path (Split-Path $scriptDir -Parent) "kinect_webcam.ax"
+if (Test-Path $legacyAx) {
+    Write-Host "正在解除註冊舊版 kinect_webcam.ax..." -ForegroundColor Yellow
+    Start-Process "regsvr32.exe" -ArgumentList "/u /s `"$legacyAx`"" -Wait | Out-Null
+}
+$legacyClsid = "{2AAC6912-8C07-4952-98D3-115A89C80C99}"
+@(
+    "HKLM:\SOFTWARE\Classes\CLSID\$legacyClsid",
+    "HKLM:\SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\$legacyClsid",
+    "HKCU:\SOFTWARE\Classes\CLSID\$legacyClsid",
+    "HKCU:\SOFTWARE\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\$legacyClsid"
+) | ForEach-Object {
+    if (Test-Path $_) {
+        Remove-Item $_ -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # 5. 重新啟動 FrameServer（視系統需求自動待命）
 Start-Service -Name "FrameServer" -ErrorAction SilentlyContinue
 
