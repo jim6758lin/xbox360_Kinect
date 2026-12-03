@@ -468,17 +468,36 @@ impl<'a> KinectSensor<'a> {
         self.init_flags_used
     }
 
-    /// 嘗試以指定旗標初始化感測器，若失敗則回傳原始 HRESULT 與中文說明
+    /// 嘗試以指定旗標初始化感測器，若為剛插電初始化中 (`E_NUI_NOTREADY`) 會短暫重試；失敗則回傳原始 HRESULT 與中文說明
     pub fn try_initialize(&mut self, flags: u32) -> Result<(), (i32, String)> {
-        let hr = unsafe { (self.vtbl().nui_initialize)(self.ptr, flags) };
-        if hr < 0 {
-            return Err((
-                hr,
-                format!("NuiInitialize(0x{:08X}) 失敗：{}", flags, describe_hresult(hr)),
-            ));
+        let mut last_hr = 0i32;
+        for attempt in 0..4 {
+            let hr = unsafe { (self.vtbl().nui_initialize)(self.ptr, flags) };
+            if hr >= 0 {
+                self.init_flags_used = Some(flags);
+                return Ok(());
+            }
+            last_hr = hr;
+            if hr == E_NUI_NOTREADY && attempt < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                continue;
+            }
+            break;
         }
-        self.init_flags_used = Some(flags);
-        Ok(())
+        let hint = if last_hr == E_NUI_NOTREADY {
+            "（請確認 Xbox 360 Kinect 12V 外接電源是否已接妥亮燈，或重新插拔更換 USB 連接埠）"
+        } else {
+            ""
+        };
+        Err((
+            last_hr,
+            format!(
+                "NuiInitialize(0x{:08X}) 失敗：{}{}",
+                flags,
+                describe_hresult(last_hr),
+                hint
+            ),
+        ))
     }
 
     /// 開啟 640x480 彩色影像串流，並同步嘗試啟用 320x240 深度＋玩家索引與坐姿骨架追蹤
