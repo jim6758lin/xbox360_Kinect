@@ -205,7 +205,7 @@ fn check_hold_with_grace(
             *since = None;
             return true;
         }
-    } else if since.is_some() && now.duration_since(*last_seen) > Duration::from_millis(250) {
+    } else if since.is_some() && now.duration_since(*last_seen) > Duration::from_millis(450) {
         *since = None;
     }
     false
@@ -527,10 +527,10 @@ impl GestureRecognizer {
         let f_len = (fx * fx + fy * fy + fz * fz).sqrt().max(1e-4);
         let cos_elbow = ((ux * fx + uy * fy + uz * fz) / (u_len * f_len)).clamp(-1.0, 1.0);
         let right_arm_up = left_hand_down
-            && dist_rh >= 0.36
-            && skel.hand_right.y > skel.elbow_right.y + 0.08
-            && skel.elbow_right.y >= skel.shoulder_right.y - 0.14
-            && cos_elbow.abs() <= 0.50;
+            && dist_rh >= 0.32
+            && skel.hand_right.y > skel.elbow_right.y + 0.06
+            && skel.elbow_right.y >= skel.shoulder_right.y - 0.22
+            && cos_elbow.abs() <= 0.65;
         if check_hold_with_grace(
             right_arm_up,
             &mut self.right_arm_90_since,

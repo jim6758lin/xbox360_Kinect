@@ -1782,12 +1782,22 @@ impl KinectTiltApp {
                                 );
                             } else {
                                 for line in ai_logs {
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(egui::Color32::from_rgb(226, 232, 240)),
-                                    );
+                                    let (text_color, is_bold) = if line.contains("【身體手勢】") {
+                                        // 符合定義且有設定對應特效並實際觸發時，以亮金黃色粗體凸顯
+                                        (egui::Color32::from_rgb(251, 191, 36), true)
+                                    } else if line.contains("【手指手勢】") {
+                                        (egui::Color32::from_rgb(56, 189, 248), false)
+                                    } else {
+                                        (egui::Color32::from_rgb(165, 177, 194), false)
+                                    };
+                                    let mut rt = egui::RichText::new(line)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(text_color);
+                                    if is_bold {
+                                        rt = rt.strong();
+                                    }
+                                    ui.label(rt);
                                 }
                             }
                         });
