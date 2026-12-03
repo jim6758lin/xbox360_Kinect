@@ -84,6 +84,82 @@ impl HeadMaskKind {
     }
 }
 
+/// 全身虛擬角色替身風格（路線二：抹除真人本體，改由全身虛擬角色同步演出）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FullBodyAvatarKind {
+    #[default]
+    None,
+    NeonCyber,
+    ChibiDoll,
+    VoxelBlock,
+}
+
+impl FullBodyAvatarKind {
+    /// 回傳所有全身虛擬角色選項與中文標籤
+    pub fn all_with_labels() -> &'static [(FullBodyAvatarKind, &'static str)] {
+        &[
+            (FullBodyAvatarKind::None, "不啟用全身替身"),
+            (FullBodyAvatarKind::NeonCyber, "⚡ 賽博霓虹發光骨架人"),
+            (FullBodyAvatarKind::ChibiDoll, "🧸 Q 版 2D 紙片人偶"),
+            (FullBodyAvatarKind::VoxelBlock, "🧱 3D 方塊積木人"),
+        ]
+    }
+
+    /// 取得全身虛擬角色中文名稱
+    pub fn label(&self) -> &'static str {
+        Self::all_with_labels()
+            .iter()
+            .find(|(k, _)| k == self)
+            .map(|(_, l)| *l)
+            .unwrap_or("不啟用全身替身")
+    }
+}
+
+/// AR 虛擬換裝與配件（路線二：保留真實臉部，於肩膀與軀幹貼合虛擬服裝或動態翅膀）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OutfitOverlayKind {
+    #[default]
+    None,
+    BusinessSuit,
+    AngelWings,
+    HeroCape,
+}
+
+impl OutfitOverlayKind {
+    /// 回傳所有 AR 換裝選項與中文標籤
+    pub fn all_with_labels() -> &'static [(OutfitOverlayKind, &'static str)] {
+        &[
+            (OutfitOverlayKind::None, "不穿戴服裝/配件"),
+            (OutfitOverlayKind::BusinessSuit, "👔 體面開會西裝＋領帶"),
+            (OutfitOverlayKind::AngelWings, "🪽 動態天使光翼"),
+            (OutfitOverlayKind::HeroCape, "🦸 英雄披風＋胸章"),
+        ]
+    }
+
+    /// 取得 AR 換裝中文名稱
+    pub fn label(&self) -> &'static str {
+        Self::all_with_labels()
+            .iter()
+            .find(|(k, _)| k == self)
+            .map(|(_, l)| *l)
+            .unwrap_or("不穿戴服裝/配件")
+    }
+}
+
+/// 每幀傳入虛擬角色引擎的 2D 骨架關節座標（供動態頭套、AR 換裝與全身偶使用）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AvatarPoseInput {
+    pub head_px: Option<(f32, f32)>,
+    pub shoulder_center_px: Option<(f32, f32)>,
+    pub shoulder_left_px: Option<(f32, f32)>,
+    pub shoulder_right_px: Option<(f32, f32)>,
+    pub elbow_left_px: Option<(f32, f32)>,
+    pub elbow_right_px: Option<(f32, f32)>,
+    pub hand_left_px: Option<(f32, f32)>,
+    pub hand_right_px: Option<(f32, f32)>,
+    pub shoulder_width_px: f32,
+}
+
 /// 虛擬角色設定（持久化保存於設定檔）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,6 +167,8 @@ pub struct AvatarSettings {
     pub enabled: bool,
     pub silhouette_material: SilhouetteMaterial,
     pub head_mask: HeadMaskKind,
+    pub full_body_avatar: FullBodyAvatarKind,
+    pub outfit: OutfitOverlayKind,
     pub custom_head_png: String,
     pub head_scale: f32,
     pub enable_clones: bool,
@@ -102,6 +180,8 @@ impl Default for AvatarSettings {
             enabled: false,
             silhouette_material: SilhouetteMaterial::Normal,
             head_mask: HeadMaskKind::None,
+            full_body_avatar: FullBodyAvatarKind::None,
+            outfit: OutfitOverlayKind::None,
             custom_head_png: String::new(),
             head_scale: 1.0,
             enable_clones: false,
@@ -152,7 +232,9 @@ impl AvatarProcessor {
     /// 判斷目前設定是否需要前景去背遮罩（供背景執行緒決定是否執行 AI／深度分割）
     pub fn needs_fg_mask(settings: &AvatarSettings) -> bool {
         settings.enabled
-            && (settings.silhouette_material != SilhouetteMaterial::Normal || settings.enable_clones)
+            && (settings.silhouette_material != SilhouetteMaterial::Normal
+                || settings.full_body_avatar != FullBodyAvatarKind::None
+                || settings.enable_clones)
     }
 
     /// 載入並縮放使用者自訂的頭像圖片（保留透明通道，限制最大邊長 180px 以確保即時效能）
@@ -172,13 +254,13 @@ impl AvatarProcessor {
         self.custom_head_h = 0;
     }
 
-    /// 將虛擬角色效果套用至 640×480 RGBA8 影格
+    /// 將虛擬角色效果套用至 640×480 RGBA8 影格（含輪廓材質、影分身、全身偶替身、AR 換裝與動態頭套）
     pub fn apply_in_place(
         &mut self,
         rgba: &mut [u8],
         fg_mask: Option<&[u8]>,
-        head_px: Option<(f32, f32)>,
-        shoulder_width_px: f32,
+        bg_rgba: Option<&[u8]>,
+        pose: AvatarPoseInput,
         hand_gesture: Option<&str>,
         settings: &AvatarSettings,
     ) {
@@ -194,50 +276,96 @@ impl AvatarProcessor {
         self.last_tick = now;
         let elapsed = now.duration_since(self.start_time).as_secs_f32();
 
-        // 1. 若有前景遮罩，先處理「輪廓材質變身」與「影分身之術」
-        if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
-            if settings.silhouette_material != SilhouetteMaterial::Normal {
-                self.src_copy.copy_from_slice(rgba);
-                apply_silhouette_material(
-                    rgba,
-                    &self.src_copy,
-                    mask,
-                    settings.silhouette_material,
-                    elapsed,
-                );
+        // 平滑追蹤頭部位置與肩寬（讓頭套、AR 服裝與全身偶更穩定不抖動）
+        if let Some(hp) = pose.head_px {
+            let prev = self.smooth_head.unwrap_or(hp);
+            let sx = prev.0 * 0.45 + hp.0 * 0.55;
+            let sy = prev.1 * 0.45 + hp.1 * 0.55;
+            let vy = (sy - self.prev_head_y) / dt;
+            self.prev_head_y = sy;
+            self.smooth_head = Some((sx, sy));
+            self.smooth_shoulder_w =
+                self.smooth_shoulder_w * 0.65 + pose.shoulder_width_px.clamp(60.0, 340.0) * 0.35;
+            let target_bob = (-vy * 0.018).clamp(-16.0, 16.0);
+            self.ear_bob = self.ear_bob * 0.72 + target_bob * 0.28;
+        }
+
+        let is_love = hand_gesture.is_some_and(|g| g.contains("愛") || g.contains("剪刀手"));
+        let is_cool =
+            hand_gesture.is_some_and(|g| g.contains("讚") || g.contains("搖滾") || g.contains("比 1"));
+        let is_fist = hand_gesture.is_some_and(|g| g.contains("拳"));
+
+        // 1. 若啟用「全身虛擬角色替身」：先將真人本體從前景遮罩擦除，再繪製全身偶
+        if settings.full_body_avatar != FullBodyAvatarKind::None {
+            if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
+                erase_foreground_with_bg(rgba, mask, bg_rgba);
+            }
+            let effective_pose = self.resolve_pose_with_fallback(pose);
+            match settings.full_body_avatar {
+                FullBodyAvatarKind::None => {}
+                FullBodyAvatarKind::NeonCyber => {
+                    draw_full_body_neon_cyber(rgba, &effective_pose, elapsed, is_love, is_cool);
+                }
+                FullBodyAvatarKind::ChibiDoll => {
+                    draw_full_body_chibi(
+                        rgba,
+                        &effective_pose,
+                        self.ear_bob,
+                        is_love,
+                        is_cool,
+                        is_fist,
+                    );
+                }
+                FullBodyAvatarKind::VoxelBlock => {
+                    draw_full_body_voxel(rgba, &effective_pose, is_love, is_cool);
+                }
+            }
+        } else {
+            // 2. 非全身替身模式時，套用「輪廓材質變身」與「影分身之術」
+            if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
+                if settings.silhouette_material != SilhouetteMaterial::Normal {
+                    self.src_copy.copy_from_slice(rgba);
+                    apply_silhouette_material(
+                        rgba,
+                        &self.src_copy,
+                        mask,
+                        settings.silhouette_material,
+                        elapsed,
+                    );
+                }
+
+                if settings.enable_clones {
+                    self.apply_shadow_clones(rgba, mask);
+                } else if !self.clone_history.is_empty() {
+                    self.clone_history.clear();
+                }
             }
 
-            if settings.enable_clones {
-                self.apply_shadow_clones(rgba, mask);
-            } else if !self.clone_history.is_empty() {
-                self.clone_history.clear();
+            // 3. 套用「AR 虛擬換裝／配件」（保留真實臉部）
+            if settings.outfit != OutfitOverlayKind::None {
+                let effective_pose = self.resolve_pose_with_fallback(pose);
+                match settings.outfit {
+                    OutfitOverlayKind::None => {}
+                    OutfitOverlayKind::BusinessSuit => {
+                        draw_outfit_business_suit(rgba, &effective_pose);
+                    }
+                    OutfitOverlayKind::AngelWings => {
+                        draw_outfit_angel_wings(rgba, &effective_pose, elapsed);
+                    }
+                    OutfitOverlayKind::HeroCape => {
+                        draw_outfit_hero_cape(rgba, &effective_pose, elapsed);
+                    }
+                }
             }
         }
 
-        // 2. 若啟用「動態頭套／自訂 PNG 頭像」且偵測到頭部位置，平滑追蹤並疊加繪製
+        // 4. 若啟用「動態頭套／自訂 PNG 頭像」，將中心下移覆蓋整張臉部而非只停在頭頂
         if settings.head_mask != HeadMaskKind::None {
-            if let Some(hp) = head_px {
-                let prev = self.smooth_head.unwrap_or(hp);
-                let sx = prev.0 * 0.45 + hp.0 * 0.55;
-                let sy = prev.1 * 0.45 + hp.1 * 0.55;
-                let vy = (sy - self.prev_head_y) / dt;
-                self.prev_head_y = sy;
-                self.smooth_head = Some((sx, sy));
-                self.smooth_shoulder_w =
-                    self.smooth_shoulder_w * 0.65 + shoulder_width_px.clamp(60.0, 340.0) * 0.35;
-
-                // 簡易彈簧阻尼計算耳朵／天線慣性晃動
-                let target_bob = (-vy * 0.018).clamp(-16.0, 16.0);
-                self.ear_bob = self.ear_bob * 0.72 + target_bob * 0.28;
-            }
-
-            if let Some((hx, hy)) = self.smooth_head {
-                let radius = (self.smooth_shoulder_w * 0.42 * settings.head_scale.clamp(0.6, 1.8))
-                    .clamp(28.0, 135.0);
-                let is_love = hand_gesture
-                    .is_some_and(|g| g.contains("愛") || g.contains("剪刀手"));
-                let is_cool = hand_gesture
-                    .is_some_and(|g| g.contains("讚") || g.contains("搖滾") || g.contains("比 1"));
+            if let Some((hx, raw_hy)) = self.smooth_head {
+                let radius = (self.smooth_shoulder_w * 0.48 * settings.head_scale.clamp(0.6, 1.8))
+                    .clamp(32.0, 145.0);
+                // 鼻樑關鍵點略高於臉部幾何中心，向下偏移 radius * 0.12 以完整包覆額頭到下巴
+                let hy = raw_hy + radius * 0.12;
 
                 match settings.head_mask {
                     HeadMaskKind::None => {}
@@ -271,15 +399,57 @@ impl AvatarProcessor {
                                 self.custom_head_h,
                                 hx,
                                 hy,
-                                radius * 2.35,
+                                radius * 2.45,
                             );
                         } else {
-                            // 尚未匯入 PNG 時以墨鏡表情作為提示替代
                             draw_emoji_cool_head(rgba, hx, hy, radius, is_love, is_cool);
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// 補全預設關節座標（當雙手或手肘暫時未入鏡時，依頭部與肩寬估算自然下垂姿勢）
+    fn resolve_pose_with_fallback(&self, pose: AvatarPoseInput) -> AvatarPoseInput {
+        let head = pose.head_px.or(self.smooth_head).unwrap_or((320.0, 175.0));
+        let sw = if pose.shoulder_width_px > 40.0 {
+            pose.shoulder_width_px
+        } else {
+            self.smooth_shoulder_w
+        };
+        let sc = pose
+            .shoulder_center_px
+            .unwrap_or((head.0, head.1 + sw * 0.62));
+        let sl = pose
+            .shoulder_left_px
+            .unwrap_or((sc.0 + sw * 0.5, sc.1 + 4.0));
+        let sr = pose
+            .shoulder_right_px
+            .unwrap_or((sc.0 - sw * 0.5, sc.1 + 4.0));
+        let el = pose
+            .elbow_left_px
+            .unwrap_or((sl.0 + sw * 0.14, sl.1 + sw * 0.65));
+        let er = pose
+            .elbow_right_px
+            .unwrap_or((sr.0 - sw * 0.14, sr.1 + sw * 0.65));
+        let hl = pose
+            .hand_left_px
+            .unwrap_or((el.0 + sw * 0.06, el.1 + sw * 0.55));
+        let hr = pose
+            .hand_right_px
+            .unwrap_or((er.0 - sw * 0.06, er.1 + sw * 0.55));
+
+        AvatarPoseInput {
+            head_px: Some(head),
+            shoulder_center_px: Some(sc),
+            shoulder_left_px: Some(sl),
+            shoulder_right_px: Some(sr),
+            elbow_left_px: Some(el),
+            elbow_right_px: Some(er),
+            hand_left_px: Some(hl),
+            hand_right_px: Some(hr),
+            shoulder_width_px: sw,
         }
     }
 
@@ -798,27 +968,364 @@ fn draw_custom_head_sprite(
     }
 }
 
+/// 抹除真人本體：優先以虛擬背景／空白參考背景覆蓋前景遮罩；若無背景則以深色舞台聚光底色替代
+fn erase_foreground_with_bg(rgba: &mut [u8], mask: &[u8], bg_rgba: Option<&[u8]>) {
+    let valid_bg = bg_rgba.filter(|b| b.len() == VCAM_WIDTH * VCAM_HEIGHT * 4);
+    for (i, &m) in mask.iter().enumerate() {
+        if m < 25 {
+            continue;
+        }
+        // 稍微擴大遮罩權重以確保真人邊緣完全消失不留殘影
+        let a = ((m as f32 / 255.0) * 1.18).clamp(0.0, 1.0);
+        let p = i * 4;
+        let (br, bg, bb) = if let Some(bg_buf) = valid_bg {
+            (bg_buf[p] as f32, bg_buf[p + 1] as f32, bg_buf[p + 2] as f32)
+        } else {
+            (18.0, 24.0, 36.0)
+        };
+        rgba[p] = (rgba[p] as f32 * (1.0 - a) + br * a) as u8;
+        rgba[p + 1] = (rgba[p + 1] as f32 * (1.0 - a) + bg * a) as u8;
+        rgba[p + 2] = (rgba[p + 2] as f32 * (1.0 - a) + bb * a) as u8;
+    }
+}
+
+/// 繪製實心抗鋸齒圓角線段（供全身虛擬角色四肢與霓虹骨架使用）
+fn draw_thick_segment(
+    rgba: &mut [u8],
+    p0: (f32, f32),
+    p1: (f32, f32),
+    radius: f32,
+    color: [u8; 3],
+    alpha: f32,
+) {
+    let min_x = (p0.0.min(p1.0) - radius - 1.5).floor().max(0.0) as usize;
+    let max_x = (p0.0.max(p1.0) + radius + 1.5)
+        .ceil()
+        .min((VCAM_WIDTH - 1) as f32) as usize;
+    let min_y = (p0.1.min(p1.1) - radius - 1.5).floor().max(0.0) as usize;
+    let max_y = (p0.1.max(p1.1) + radius + 1.5)
+        .ceil()
+        .min((VCAM_HEIGHT - 1) as f32) as usize;
+
+    let vx = p1.0 - p0.0;
+    let vy = p1.1 - p0.1;
+    let len_sq = vx * vx + vy * vy;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let wx = px as f32 - p0.0;
+            let wy = py as f32 - p0.1;
+            let t = if len_sq > 1e-4 {
+                ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = p0.0 + t * vx;
+            let cy = p0.1 + t * vy;
+            let dist = ((px as f32 - cx).powi(2) + (py as f32 - cy).powi(2)).sqrt();
+            if dist <= radius + 1.0 {
+                let aa = (radius + 1.0 - dist).clamp(0.0, 1.0) * alpha;
+                let idx = (py * VCAM_WIDTH + px) * 4;
+                rgba[idx] = (rgba[idx] as f32 * (1.0 - aa) + color[0] as f32 * aa) as u8;
+                rgba[idx + 1] =
+                    (rgba[idx + 1] as f32 * (1.0 - aa) + color[1] as f32 * aa) as u8;
+                rgba[idx + 2] =
+                    (rgba[idx + 2] as f32 * (1.0 - aa) + color[2] as f32 * aa) as u8;
+            }
+        }
+    }
+}
+
+/// 繪製帶立體邊框的實心矩形（供 3D 方塊積木人與西裝使用）
+fn draw_shaded_box(
+    rgba: &mut [u8],
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    fill: [u8; 3],
+    border: [u8; 3],
+) {
+    let x0 = (cx - w * 0.5).round().max(0.0) as usize;
+    let x1 = (cx + w * 0.5).round().min((VCAM_WIDTH - 1) as f32) as usize;
+    let y0 = (cy - h * 0.5).round().max(0.0) as usize;
+    let y1 = (cy + h * 0.5).round().min((VCAM_HEIGHT - 1) as f32) as usize;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let is_edge = x <= x0 + 1 || x + 1 >= x1 || y <= y0 + 1 || y + 1 >= y1;
+            let col = if is_edge { border } else { fill };
+            let p = (y * VCAM_WIDTH + x) * 4;
+            rgba[p] = col[0];
+            rgba[p + 1] = col[1];
+            rgba[p + 2] = col[2];
+        }
+    }
+}
+
+/// 全身偶風格 1：⚡ 賽博霓虹發光骨架人
+fn draw_full_body_neon_cyber(
+    rgba: &mut [u8],
+    pose: &AvatarPoseInput,
+    t: f32,
+    is_love: bool,
+    is_cool: bool,
+) {
+    let head = pose.head_px.unwrap_or((320.0, 175.0));
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 240.0));
+    let sl = pose.shoulder_left_px.unwrap_or((380.0, 245.0));
+    let sr = pose.shoulder_right_px.unwrap_or((260.0, 245.0));
+    let el = pose.elbow_left_px.unwrap_or((400.0, 320.0));
+    let er = pose.elbow_right_px.unwrap_or((240.0, 320.0));
+    let hl = pose.hand_left_px.unwrap_or((410.0, 390.0));
+    let hr = pose.hand_right_px.unwrap_or((230.0, 390.0));
+    let sw = pose.shoulder_width_px.max(60.0);
+    let hip_c = (sc.0, (sc.1 + sw * 1.15).min(VCAM_HEIGHT as f32 - 8.0));
+
+    let bones = [
+        (head, sc),
+        (sc, hip_c),
+        (sr, sl),
+        (sl, el),
+        (el, hl),
+        (sr, er),
+        (er, hr),
+    ];
+    for (a, b) in bones {
+        draw_thick_segment(rgba, a, b, 11.0, [14, 165, 233], 0.35);
+        draw_thick_segment(rgba, a, b, 5.0, [56, 239, 255], 0.96);
+    }
+
+    // 發光關節節點
+    for pt in [sc, sl, sr, el, er, hip_c] {
+        draw_filled_circle(rgba, pt.0, pt.1, 8.5, [236, 72, 153], 0.95);
+        draw_filled_circle(rgba, pt.0, pt.1, 4.0, [255, 240, 250], 1.0);
+    }
+    for pt in [hl, hr] {
+        let pulse = 1.0 + 0.15 * (t * 8.0).sin();
+        draw_filled_circle(rgba, pt.0, pt.1, 14.0 * pulse, [56, 189, 248], 0.45);
+        draw_filled_circle(rgba, pt.0, pt.1, 8.0, [224, 248, 255], 1.0);
+    }
+
+    let head_r = (sw * 0.36).clamp(28.0, 72.0);
+    draw_robot_head(rgba, head.0, head.1, head_r, (t * 5.0).sin() * 3.0, t, is_love);
+    if is_cool {
+        draw_sunglasses(rgba, head.0, head.1 - head_r * 0.08, head_r);
+    }
+}
+
+/// 全身偶風格 2：🧸 Q 版 2D 紙片人偶（圓潤可愛比例＋手部拳頭/比讚變化）
+fn draw_full_body_chibi(
+    rgba: &mut [u8],
+    pose: &AvatarPoseInput,
+    ear_bob: f32,
+    is_love: bool,
+    is_cool: bool,
+    is_fist: bool,
+) {
+    let head = pose.head_px.unwrap_or((320.0, 175.0));
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 240.0));
+    let sl = pose.shoulder_left_px.unwrap_or((380.0, 245.0));
+    let sr = pose.shoulder_right_px.unwrap_or((260.0, 245.0));
+    let el = pose.elbow_left_px.unwrap_or((400.0, 320.0));
+    let er = pose.elbow_right_px.unwrap_or((240.0, 320.0));
+    let hl = pose.hand_left_px.unwrap_or((410.0, 390.0));
+    let hr = pose.hand_right_px.unwrap_or((230.0, 390.0));
+    let sw = pose.shoulder_width_px.max(60.0);
+
+    // 圓潤帽 T 軀幹
+    let torso_h = sw * 1.15;
+    let torso_cy = sc.1 + torso_h * 0.48;
+    draw_thick_segment(
+        rgba,
+        (sc.0, sc.1 + 10.0),
+        (sc.0, torso_cy + torso_h * 0.42),
+        sw * 0.38,
+        [59, 130, 246],
+        1.0,
+    );
+    draw_filled_circle(rgba, sc.0, sc.1 + sw * 0.32, sw * 0.18, [250, 204, 21], 0.92);
+
+    // 手臂（藍色袖子＋膚色圓手）
+    for (s, e, h) in [(sl, el, hl), (sr, er, hr)] {
+        draw_thick_segment(rgba, s, e, (sw * 0.13).max(9.0), [37, 99, 235], 1.0);
+        draw_thick_segment(rgba, e, h, (sw * 0.11).max(8.0), [96, 165, 250], 1.0);
+        let hand_col = if is_fist {
+            [248, 113, 113]
+        } else {
+            [254, 215, 170]
+        };
+        draw_filled_circle(rgba, h.0, h.1, (sw * 0.13).max(10.0), hand_col, 1.0);
+    }
+
+    // 超大 Q 版可愛頭部
+    let head_r = (sw * 0.46).clamp(36.0, 92.0);
+    draw_animal_head(rgba, head.0, head.1, head_r, ear_bob, true, is_love, is_cool);
+}
+
+/// 全身偶風格 3：🧱 3D 方塊積木人（Minecraft 風格）
+fn draw_full_body_voxel(rgba: &mut [u8], pose: &AvatarPoseInput, is_love: bool, is_cool: bool) {
+    let head = pose.head_px.unwrap_or((320.0, 175.0));
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 240.0));
+    let sl = pose.shoulder_left_px.unwrap_or((380.0, 245.0));
+    let sr = pose.shoulder_right_px.unwrap_or((260.0, 245.0));
+    let el = pose.elbow_left_px.unwrap_or((400.0, 320.0));
+    let er = pose.elbow_right_px.unwrap_or((240.0, 320.0));
+    let hl = pose.hand_left_px.unwrap_or((410.0, 390.0));
+    let hr = pose.hand_right_px.unwrap_or((230.0, 390.0));
+    let sw = pose.shoulder_width_px.max(60.0);
+
+    // 方塊軀幹（青綠上衣）
+    draw_shaded_box(
+        rgba,
+        sc.0,
+        sc.1 + sw * 0.56,
+        sw * 0.84,
+        sw * 1.10,
+        [20, 184, 166],
+        [15, 118, 110],
+    );
+
+    // 方塊手臂
+    for (s, e, h) in [(sl, el, hl), (sr, er, hr)] {
+        draw_thick_segment(rgba, s, e, (sw * 0.13).max(10.0), [13, 148, 136], 1.0);
+        draw_thick_segment(rgba, e, h, (sw * 0.12).max(9.0), [245, 200, 155], 1.0);
+        draw_shaded_box(rgba, h.0, h.1, sw * 0.22, sw * 0.22, [245, 200, 155], [160, 115, 80]);
+    }
+
+    // 方塊頭部＋像素五官
+    let hs = (sw * 0.68).clamp(52.0, 130.0);
+    draw_shaded_box(rgba, head.0, head.1, hs, hs, [245, 200, 155], [120, 82, 52]);
+    // 像素頭髮
+    draw_shaded_box(
+        rgba,
+        head.0,
+        head.1 - hs * 0.36,
+        hs,
+        hs * 0.28,
+        [68, 42, 24],
+        [45, 26, 14],
+    );
+    if is_cool {
+        draw_sunglasses(rgba, head.0, head.1 - hs * 0.05, hs * 0.52);
+    } else {
+        let eye_col = if is_love {
+            [244, 63, 94]
+        } else {
+            [59, 130, 246]
+        };
+        for side in [-1.0_f32, 1.0_f32] {
+            draw_shaded_box(
+                rgba,
+                head.0 + side * hs * 0.20,
+                head.1,
+                hs * 0.16,
+                hs * 0.12,
+                eye_col,
+                [255, 255, 255],
+            );
+        }
+    }
+}
+
+/// AR 虛擬換裝 1：👔 體面開會西裝＋紅色領帶（貼合肩膀與胸前）
+fn draw_outfit_business_suit(rgba: &mut [u8], pose: &AvatarPoseInput) {
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 255.0));
+    let sw = pose.shoulder_width_px.max(70.0);
+    let suit_w = sw * 1.18;
+    let suit_h = sw * 1.35;
+    let suit_cy = sc.1 + suit_h * 0.45;
+
+    // 深藍灰西裝外套主體
+    draw_shaded_box(
+        rgba,
+        sc.0,
+        suit_cy,
+        suit_w,
+        suit_h,
+        [30, 41, 59],
+        [15, 23, 42],
+    );
+    // 白色襯衫 V 領
+    draw_filled_triangle(
+        rgba,
+        (sc.0 - sw * 0.22, sc.1 - 6.0),
+        (sc.0 + sw * 0.22, sc.1 - 6.0),
+        (sc.0, sc.1 + sw * 0.58),
+        [248, 250, 252],
+    );
+    // 亮紅色領帶
+    draw_filled_triangle(
+        rgba,
+        (sc.0 - sw * 0.07, sc.1 + 4.0),
+        (sc.0 + sw * 0.07, sc.1 + 4.0),
+        (sc.0, sc.1 + sw * 0.64),
+        [220, 38, 38],
+    );
+}
+
+/// AR 虛擬換裝 2：🪽 動態天使光翼（雙手張開時翅膀更展開）
+fn draw_outfit_angel_wings(rgba: &mut [u8], pose: &AvatarPoseInput, t: f32) {
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 255.0));
+    let sw = pose.shoulder_width_px.max(70.0);
+    let flap = (t * 4.2).sin() * 14.0;
+
+    for side in [-1.0_f32, 1.0_f32] {
+        let base = (sc.0 + side * sw * 0.28, sc.1 + 12.0);
+        let tip1 = (sc.0 + side * sw * 1.35, sc.1 - sw * 0.65 + flap);
+        let low1 = (sc.0 + side * sw * 0.92, sc.1 + sw * 0.55 + flap * 0.5);
+        draw_filled_triangle(rgba, base, tip1, low1, [241, 245, 249]);
+
+        let tip2 = (sc.0 + side * sw * 1.15, sc.1 - sw * 0.35 + flap * 0.7);
+        let low2 = (sc.0 + side * sw * 0.68, sc.1 + sw * 0.75);
+        draw_filled_triangle(rgba, base, tip2, low2, [224, 242, 254]);
+    }
+}
+
+/// AR 虛擬換裝 3：🦸 英雄披風＋金色胸章
+fn draw_outfit_hero_cape(rgba: &mut [u8], pose: &AvatarPoseInput, t: f32) {
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 255.0));
+    let sw = pose.shoulder_width_px.max(70.0);
+    let wave = (t * 5.0).sin() * 12.0;
+
+    draw_filled_triangle(
+        rgba,
+        (sc.0 - sw * 0.55, sc.1),
+        (sc.0 + sw * 0.55, sc.1),
+        (sc.0 + wave, (sc.1 + sw * 1.55).min(VCAM_HEIGHT as f32 - 2.0)),
+        [220, 38, 38],
+    );
+    draw_filled_circle(rgba, sc.0, sc.1 + sw * 0.32, (sw * 0.16).max(12.0), [250, 204, 21], 1.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 驗證各種輪廓材質變身、影分身與動態頭套渲染管線不會溢位或崩潰
+    /// 驗證各種輪廓材質變身、影分身、全身偶替身、AR 換裝與動態頭套渲染管線不會溢位或崩潰
     #[test]
     fn test_avatar_silhouette_and_head_masks() {
         let mut proc = AvatarProcessor::new();
         let mut frame = vec![90u8; VCAM_WIDTH * VCAM_HEIGHT * 4];
+        let bg = vec![30u8; VCAM_WIDTH * VCAM_HEIGHT * 4];
         let mut mask = vec![0u8; VCAM_WIDTH * VCAM_HEIGHT];
         for y in 120..420 {
             for x in 220..420 {
                 mask[y * VCAM_WIDTH + x] = 255;
             }
         }
+        let pose = AvatarPoseInput {
+            head_px: Some((320.0, 150.0)),
+            shoulder_width_px: 150.0,
+            ..Default::default()
+        };
 
         for &(mat, _) in SilhouetteMaterial::all_with_labels() {
             let settings = AvatarSettings {
                 enabled: true,
                 silhouette_material: mat,
                 head_mask: HeadMaskKind::Cat,
+                full_body_avatar: FullBodyAvatarKind::None,
+                outfit: OutfitOverlayKind::AngelWings,
                 custom_head_png: String::new(),
                 head_scale: 1.0,
                 enable_clones: true,
@@ -826,12 +1333,27 @@ mod tests {
             proc.apply_in_place(
                 &mut frame,
                 Some(&mask),
-                Some((320.0, 150.0)),
-                150.0,
+                Some(&bg),
+                pose,
                 Some("✌️ 剪刀手"),
                 &settings,
             );
         }
+
+        for &(fb, _) in FullBodyAvatarKind::all_with_labels() {
+            let settings = AvatarSettings {
+                enabled: true,
+                silhouette_material: SilhouetteMaterial::Normal,
+                head_mask: HeadMaskKind::None,
+                full_body_avatar: fb,
+                outfit: OutfitOverlayKind::None,
+                custom_head_png: String::new(),
+                head_scale: 1.0,
+                enable_clones: false,
+            };
+            proc.apply_in_place(&mut frame, Some(&mask), Some(&bg), pose, Some("👍 按讚"), &settings);
+        }
+
         assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
     }
 }

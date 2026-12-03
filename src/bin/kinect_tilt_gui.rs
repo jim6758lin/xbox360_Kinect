@@ -15,7 +15,8 @@ use kinect_tilt::ai_vision::{
 };
 use kinect_tilt::autostart::{is_autostart_enabled, set_autostart_enabled};
 use kinect_tilt::avatar::{
-    AvatarProcessor, AvatarSettings, HeadMaskKind, SilhouetteMaterial,
+    AvatarPoseInput, AvatarProcessor, AvatarSettings, FullBodyAvatarKind, HeadMaskKind,
+    OutfitOverlayKind, SilhouetteMaterial,
 };
 use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
@@ -971,7 +972,10 @@ fn spawn_capture_worker(
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
                     if is_webcam {
                         let need_pose = gestures.enabled
-                            || (avatar.enabled && avatar.head_mask != HeadMaskKind::None);
+                            || (avatar.enabled
+                                && (avatar.head_mask != HeadMaskKind::None
+                                    || avatar.full_body_avatar != FullBodyAvatarKind::None
+                                    || avatar.outfit != OutfitOverlayKind::None));
                         if need_pose && ai_engine.has_pose() {
                             let mirror = mirror_flag.load(Ordering::Relaxed);
                             latest_ai_skeleton = ai_engine.estimate_skeleton(&local_rgba, mirror);
@@ -1057,7 +1061,7 @@ fn spawn_capture_worker(
 
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
 
-                    // 套用「虛擬角色」引擎（輪廓材質變身、影分身與動態頭套）
+                    // 套用「虛擬角色」引擎（輪廓材質變身、影分身、全身偶替身、AR 換裝與動態頭套）
                     if avatar.enabled {
                         let mirror_now = mirror_flag.load(Ordering::Relaxed);
                         let avatar_skel = if is_webcam {
@@ -1065,19 +1069,48 @@ fn spawn_capture_worker(
                         } else {
                             None
                         };
-                        let (head_px, shoulder_w_px) = if let Some(sk) = avatar_skel.as_ref() {
+                        let pose_input = if let Some(sk) = avatar_skel.as_ref() {
                             let hp = project_joint_to_color_px(sk.head, mirror_now);
+                            let sc = project_joint_to_color_px(sk.shoulder_center, mirror_now);
                             let sl = project_joint_to_color_px(sk.shoulder_left, mirror_now);
                             let sr = project_joint_to_color_px(sk.shoulder_right, mirror_now);
+                            let el = project_joint_to_color_px(sk.elbow_left, mirror_now);
+                            let er = project_joint_to_color_px(sk.elbow_right, mirror_now);
+                            let hl = project_joint_to_color_px(sk.hand_left, mirror_now);
+                            let hr = project_joint_to_color_px(sk.hand_right, mirror_now);
                             let sw = match (sl, sr) {
-                                (Some(l), Some(r)) => ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt(),
+                                (Some(l), Some(r)) => {
+                                    ((l.0 - r.0).powi(2) + (l.1 - r.1).powi(2)).sqrt()
+                                }
                                 _ => 140.0,
                             };
-                            (hp, sw)
+                            AvatarPoseInput {
+                                head_px: hp,
+                                shoulder_center_px: sc,
+                                shoulder_left_px: sl,
+                                shoulder_right_px: sr,
+                                elbow_left_px: el,
+                                elbow_right_px: er,
+                                hand_left_px: hl,
+                                hand_right_px: hr,
+                                shoulder_width_px: sw,
+                            }
+                        } else if let Some((hp, sw)) = ai_engine.latest_head_box() {
+                            // 雙手未入鏡時仍直接採用 MoveNet 臉部中心與肩寬，確保頭套準確套住臉部
+                            AvatarPoseInput {
+                                head_px: Some(hp),
+                                shoulder_width_px: sw,
+                                ..Default::default()
+                            }
                         } else {
-                            (Some((latest_head_x, 165.0)), 140.0)
+                            AvatarPoseInput {
+                                head_px: Some((latest_head_x, 210.0)),
+                                shoulder_width_px: 140.0,
+                                ..Default::default()
+                            }
                         };
                         let hand_gest = latest_hand_analysis.as_ref().map(|h| h.gesture_name);
+                        let bg_ref = processor.active_bg_rgba(effects.virtual_bg);
                         avatar_processor.apply_in_place(
                             &mut local_rgba,
                             if has_fg_mask {
@@ -1085,8 +1118,8 @@ fn spawn_capture_worker(
                             } else {
                                 None
                             },
-                            head_px,
-                            shoulder_w_px,
+                            bg_ref,
+                            pose_input,
                             hand_gest,
                             &avatar,
                         );
@@ -4043,6 +4076,82 @@ impl KinectTiltApp {
                             );
                         }
                     }
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // --- 區塊 3：全身虛擬角色替身（路線二：本人消失，全身偶登場） ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(self.config.avatar.enabled && pose_ready, |ui| {
+                    ui.strong(egui::RichText::new("全身虛擬角色替身（本人消失）").size(14.5));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "自動以背景抹除本人，改由全身虛擬角色依你的骨架與手勢同步演出",
+                            )
+                            .size(11.5)
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("全身角色：");
+                        egui::ComboBox::from_id_salt("avatar_full_body")
+                            .width(ui.available_width())
+                            .selected_text(self.config.avatar.full_body_avatar.label())
+                            .show_ui(ui, |ui| {
+                                for &(fb, lbl) in FullBodyAvatarKind::all_with_labels() {
+                                    if ui
+                                        .selectable_label(
+                                            self.config.avatar.full_body_avatar == fb,
+                                            lbl,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.config.avatar.full_body_avatar = fb;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // --- 區塊 4：AR 虛擬換裝 / 配件（保留真實臉部） ---
+        egui::Frame::group(ui.style())
+            .fill(egui::Color32::from_rgb(28, 32, 40))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(self.config.avatar.enabled && pose_ready, |ui| {
+                    ui.strong(egui::RichText::new("AR 虛擬換裝 / 配件").size(14.5));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("服裝配件：");
+                        egui::ComboBox::from_id_salt("avatar_outfit")
+                            .width(ui.available_width())
+                            .selected_text(self.config.avatar.outfit.label())
+                            .show_ui(ui, |ui| {
+                                for &(of, lbl) in OutfitOverlayKind::all_with_labels() {
+                                    if ui
+                                        .selectable_label(self.config.avatar.outfit == of, lbl)
+                                        .clicked()
+                                    {
+                                        self.config.avatar.outfit = of;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
                 });
             });
 

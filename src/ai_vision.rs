@@ -70,6 +70,7 @@ pub struct AiVisionEngine {
     pose_input_buf: Vec<u8>,
     hand_input_buf: Vec<f32>,
     seg_small_mask: Vec<f32>,
+    last_head_box: Option<((f32, f32), f32)>,
 }
 
 impl AiVisionEngine {
@@ -131,7 +132,13 @@ impl AiVisionEngine {
             pose_input_buf: vec![0u8; POSE_H * POSE_W * 4],
             hand_input_buf: vec![0.0f32; HAND_H * HAND_W * 3],
             seg_small_mask: vec![0.0f32; seg_h * seg_w],
+            last_head_box: None,
         }
+    }
+
+    /// 取得最近一次 MoveNet 推論出的臉部中心與肩寬（不依賴手腕是否入鏡，供動態頭套精準定位）
+    pub fn latest_head_box(&self) -> Option<((f32, f32), f32)> {
+        self.last_head_box
     }
 
     /// 是否已成功載入 AI 人像去背模型
@@ -327,6 +334,20 @@ impl AiVisionEngine {
         let er = kp(idx_er);
         let wl = kp(idx_wl);
         let wr = kp(idx_wr);
+
+        // 先記錄臉部中心與肩寬（即使雙手放在桌面下方未入鏡，動態頭套仍能精準對齊臉部）
+        if nose.2 >= 0.22 {
+            let sw = if sl.2 >= 0.20 && sr.2 >= 0.20 {
+                ((sl.0 - sr.0).powi(2) + (sl.1 - sr.1).powi(2))
+                    .sqrt()
+                    .max(50.0)
+            } else {
+                140.0
+            };
+            self.last_head_box = Some(((nose.0, nose.1 + sw * 0.04), sw));
+        } else {
+            self.last_head_box = None;
+        }
 
         if nose.2 < 0.22
             || sl.2 < 0.22

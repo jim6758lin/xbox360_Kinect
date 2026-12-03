@@ -259,6 +259,19 @@ impl EffectsProcessor {
         self.captured_bg.is_some()
     }
 
+    /// 取得目前可用於替換真人的背景緩衝區（優先回傳啟用中的虛擬背景，否則回傳已擷取的空白參考背景）
+    pub fn active_bg_rgba(&self, virtual_bg: VirtualBgMode) -> Option<&[u8]> {
+        match virtual_bg {
+            VirtualBgMode::StudioBlue => Some(&self.studio_blue_bg),
+            VirtualBgMode::WarmStudy => Some(&self.warm_study_bg),
+            VirtualBgMode::CustomImage => {
+                Some(self.custom_bg_rgba.as_deref().unwrap_or(&self.studio_blue_bg))
+            }
+            VirtualBgMode::BokehBlur => Some(&self.temp_row),
+            VirtualBgMode::Off => self.captured_bg.as_deref(),
+        }
+    }
+
     /// 載入並縮放自訂背景圖片（PNG/JPG/BMP）或動態循環影片（MP4/MOV/WMV/AVI）為 640x480 RGBA8
     pub fn load_custom_background(&mut self, path: &Path) -> Result<(), String> {
         if is_video_extension(path) {
