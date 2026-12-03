@@ -174,6 +174,7 @@ enum WorkerCommand {
     UpdateGestures(GestureSettings),
     UpdateAvatar(AvatarSettings),
     LoadCustomAvatarHead(String),
+    LoadVrmModel(String),
     SpawnParticles(ParticleKind),
     TriggerLightning,
     TriggerSword,
@@ -591,6 +592,16 @@ fn spawn_capture_worker(
                 }
             }
         }
+        // 若設定中已有 3D VRM/GLB 模型路徑，啟動時先預載
+        if !avatar.vrm_model_path.trim().is_empty() {
+            let res = avatar_processor.load_vrm_or_glb(Path::new(&avatar.vrm_model_path));
+            if let Ok(mut st) = shared.lock() {
+                st.avatar_status = match res {
+                    Ok(msg) => msg,
+                    Err(e) => e,
+                };
+            }
+        }
 
         let mut pending_angle: Option<i32> = None;
         let mut auto_tilt = initial_auto_tilt;
@@ -759,6 +770,20 @@ fn spawn_capture_worker(
                         } else {
                             match avatar_processor.load_custom_head_png(Path::new(&path_str)) {
                                 Ok(()) => "✓ 已成功載入自訂 PNG 頭像！".to_string(),
+                                Err(e) => e,
+                            }
+                        };
+                        if let Ok(mut st) = shared.lock() {
+                            st.avatar_status = status;
+                        }
+                        ctx.request_repaint();
+                    }
+                    WorkerCommand::LoadVrmModel(path_str) => {
+                        let status = if path_str.trim().is_empty() {
+                            avatar_processor.reset_builtin_3d_model()
+                        } else {
+                            match avatar_processor.load_vrm_or_glb(Path::new(&path_str)) {
+                                Ok(msg) => msg,
                                 Err(e) => e,
                             }
                         };
@@ -4107,6 +4132,48 @@ impl KinectTiltApp {
                                 }
                             });
                     });
+
+                    if self.config.avatar.full_body_avatar == FullBodyAvatarKind::Model3D {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("📂 載入 VRM / GLB 模型...").clicked() {
+                                if let Some(path) = pick_vrm_or_glb_model() {
+                                    self.config.avatar.vrm_model_path = path.clone();
+                                    let _ = self
+                                        .cmd_tx
+                                        .send(WorkerCommand::LoadVrmModel(path));
+                                    changed = true;
+                                }
+                            }
+                            if !self.config.avatar.vrm_model_path.is_empty()
+                                && ui.button("重設內建 3D 人偶").clicked()
+                            {
+                                self.config.avatar.vrm_model_path.clear();
+                                let _ = self
+                                    .cmd_tx
+                                    .send(WorkerCommand::LoadVrmModel(String::new()));
+                                changed = true;
+                            }
+                        });
+                        let model_hint = if self.config.avatar.vrm_model_path.is_empty() {
+                            "目前使用：內建 3D 機甲人偶（支援 Kinect 與一般 Webcam 即時動作追蹤）"
+                                .to_string()
+                        } else {
+                            format!("目前模型：{}", self.config.avatar.vrm_model_path)
+                        };
+                        ui.label(
+                            egui::RichText::new(model_hint)
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(160, 210, 255)),
+                        );
+                        if !avatar_status.is_empty() {
+                            ui.label(
+                                egui::RichText::new(avatar_status)
+                                    .size(11.5)
+                                    .color(egui::Color32::from_rgb(130, 225, 160)),
+                            );
+                        }
+                    }
                 });
             });
 
@@ -4530,5 +4597,13 @@ fn pick_avatar_head_png() -> Option<String> {
     pick_file_dialog(
         "PNG / 圖片 (*.png;*.jpg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0所有檔案 (*.*)\0*.*\0\0",
         "選擇虛擬角色自訂頭像圖片（建議透明背景 PNG）\0",
+    )
+}
+
+/// 呼叫 Windows 原生檔案選擇對話框挑選 3D VRM / GLB 虛擬角色模型
+fn pick_vrm_or_glb_model() -> Option<String> {
+    pick_file_dialog(
+        "3D 虛擬角色模型 (*.vrm;*.glb)\0*.vrm;*.glb\0所有檔案 (*.*)\0*.*\0\0",
+        "選擇 VRM 或 GLB 3D 虛擬角色模型\0",
     )
 }

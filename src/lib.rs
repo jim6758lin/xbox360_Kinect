@@ -3,6 +3,7 @@
 pub mod ai_vision;
 pub mod autostart;
 pub mod avatar;
+pub mod avatar_3d;
 pub mod effects;
 pub mod gestures;
 pub mod kinect;

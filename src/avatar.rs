@@ -92,6 +92,7 @@ pub enum FullBodyAvatarKind {
     NeonCyber,
     ChibiDoll,
     VoxelBlock,
+    Model3D,
 }
 
 impl FullBodyAvatarKind {
@@ -102,6 +103,7 @@ impl FullBodyAvatarKind {
             (FullBodyAvatarKind::NeonCyber, "⚡ 賽博霓虹發光骨架人"),
             (FullBodyAvatarKind::ChibiDoll, "🧸 Q 版 2D 紙片人偶"),
             (FullBodyAvatarKind::VoxelBlock, "🧱 3D 方塊積木人"),
+            (FullBodyAvatarKind::Model3D, "🎭 3D 虛擬角色 (VRM / GLB)"),
         ]
     }
 
@@ -175,6 +177,7 @@ pub struct AvatarSettings {
     pub full_body_avatar: FullBodyAvatarKind,
     pub outfit: OutfitOverlayKind,
     pub custom_head_png: String,
+    pub vrm_model_path: String,
     pub head_scale: f32,
     pub enable_clones: bool,
 }
@@ -188,6 +191,7 @@ impl Default for AvatarSettings {
             full_body_avatar: FullBodyAvatarKind::None,
             outfit: OutfitOverlayKind::None,
             custom_head_png: String::new(),
+            vrm_model_path: String::new(),
             head_scale: 1.0,
             enable_clones: false,
         }
@@ -214,6 +218,8 @@ pub struct AvatarProcessor {
     start_time: Instant,
     last_tick: Instant,
     src_copy: Vec<u8>,
+    renderer_3d: Option<crate::avatar_3d::Avatar3DRenderer>,
+    renderer_3d_failed: bool,
 }
 
 impl AvatarProcessor {
@@ -233,6 +239,43 @@ impl AvatarProcessor {
             start_time: now,
             last_tick: now,
             src_copy: vec![0u8; VCAM_WIDTH * VCAM_HEIGHT * 4],
+            renderer_3d: None,
+            renderer_3d_failed: false,
+        }
+    }
+
+    /// 取得或延遲初始化 3D VRM/GLB `wgpu` 離線渲染器
+    fn ensure_3d_renderer(&mut self) -> Result<&mut crate::avatar_3d::Avatar3DRenderer, String> {
+        if self.renderer_3d_failed {
+            return Err("3D 渲染器初始化失敗，請確認顯示驅動支援 wgpu".to_string());
+        }
+        if self.renderer_3d.is_none() {
+            match crate::avatar_3d::Avatar3DRenderer::new() {
+                Ok(r) => self.renderer_3d = Some(r),
+                Err(e) => {
+                    self.renderer_3d_failed = true;
+                    return Err(e);
+                }
+            }
+        }
+        self.renderer_3d
+            .as_mut()
+            .ok_or_else(|| "無法取得 3D 渲染器".to_string())
+    }
+
+    /// 載入外部 `.vrm` 或 `.glb` 3D 人形模型
+    pub fn load_vrm_or_glb(&mut self, path: &Path) -> Result<String, String> {
+        let renderer = self.ensure_3d_renderer()?;
+        renderer.load_vrm_or_glb(path)
+    }
+
+    /// 重設回內建 3D 機甲人偶
+    pub fn reset_builtin_3d_model(&mut self) -> String {
+        if let Some(renderer) = self.renderer_3d.as_mut() {
+            renderer.load_builtin_model();
+            format!("已重設為 {}", renderer.model_summary())
+        } else {
+            "已重設為內建 3D 機甲人偶".to_string()
         }
     }
 
@@ -343,6 +386,15 @@ impl AvatarProcessor {
                 }
                 FullBodyAvatarKind::VoxelBlock => {
                     draw_full_body_voxel(rgba, &effective_pose, is_love, is_cool);
+                }
+                FullBodyAvatarKind::Model3D => {
+                    if let Ok(renderer) = self.ensure_3d_renderer() {
+                        if let Some(frame3d) =
+                            renderer.render_rgba(&effective_pose, hand_gesture, elapsed)
+                        {
+                            crate::avatar_3d::composite_3d_rgba_over_frame(rgba, frame3d);
+                        }
+                    }
                 }
             }
         } else {
@@ -1734,11 +1786,9 @@ mod tests {
                 enabled: true,
                 silhouette_material: mat,
                 head_mask: HeadMaskKind::Cat,
-                full_body_avatar: FullBodyAvatarKind::None,
                 outfit: OutfitOverlayKind::AngelWings,
-                custom_head_png: String::new(),
-                head_scale: 1.0,
                 enable_clones: true,
+                ..Default::default()
             };
             proc.apply_in_place(
                 &mut frame,
@@ -1753,13 +1803,8 @@ mod tests {
         for &(fb, _) in FullBodyAvatarKind::all_with_labels() {
             let settings = AvatarSettings {
                 enabled: true,
-                silhouette_material: SilhouetteMaterial::Normal,
-                head_mask: HeadMaskKind::None,
                 full_body_avatar: fb,
-                outfit: OutfitOverlayKind::None,
-                custom_head_png: String::new(),
-                head_scale: 1.0,
-                enable_clones: false,
+                ..Default::default()
             };
             proc.apply_in_place(&mut frame, Some(&mask), Some(&bg), pose, Some("👍 按讚"), &settings);
         }
@@ -1767,13 +1812,8 @@ mod tests {
         for &(of, _) in OutfitOverlayKind::all_with_labels() {
             let settings = AvatarSettings {
                 enabled: true,
-                silhouette_material: SilhouetteMaterial::Normal,
-                head_mask: HeadMaskKind::None,
-                full_body_avatar: FullBodyAvatarKind::None,
                 outfit: of,
-                custom_head_png: String::new(),
-                head_scale: 1.0,
-                enable_clones: false,
+                ..Default::default()
             };
             proc.apply_in_place(&mut frame, Some(&mask), Some(&bg), pose, None, &settings);
         }
