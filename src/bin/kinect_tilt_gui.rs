@@ -418,64 +418,80 @@ fn discover_sources(kinect_runtime: Option<&KinectRuntime>) -> Vec<VideoSourceOp
     sources
 }
 
-/// 統一處理 Kinect 或 AI 2D 骨架投影追蹤、手勢識別與對應動作派發
+/// 以 21 點手部模型獨立驗證左右手掌心座標（支援單手出現、另一手離場或未入鏡的狀況）
 #[allow(clippy::too_many_arguments)]
-fn update_skeleton_tracking_and_triggers(
-    skel: &SkeletonSnapshot,
-    mirror: bool,
-    verified_palms: Option<(Option<(f32, f32)>, Option<(f32, f32)>)>,
-    recognizer: &mut GestureRecognizer,
+fn evaluate_verified_palms(
+    ai_engine: &mut AiVisionEngine,
+    rgba: &[u8],
+    frame_seq_counter: u64,
+    lh_px: Option<(f32, f32)>,
+    le_px: Option<(f32, f32)>,
+    rh_px: Option<(f32, f32)>,
+    re_px: Option<(f32, f32)>,
+    verified_left_palm: &mut Option<(f32, f32)>,
+    verified_right_palm: &mut Option<(f32, f32)>,
+    last_verified_left_at: &mut Instant,
+    last_verified_right_at: &mut Instant,
+    latest_hand_analysis: &mut Option<HandAnalysis>,
+) -> Option<(Option<(f32, f32)>, Option<(f32, f32)>)> {
+    if !ai_engine.has_hand_landmarks() {
+        *verified_left_palm = None;
+        *verified_right_palm = None;
+        *latest_hand_analysis = None;
+        return None;
+    }
+
+    if frame_seq_counter % 2 == 0 {
+        let now_hand = Instant::now();
+        let right_ha = rh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, re_px));
+        let left_ha = lh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, le_px));
+
+        if let Some(ha) = right_ha.as_ref() {
+            *verified_right_palm = Some(ha.palm_center_px);
+            *last_verified_right_at = now_hand;
+        } else if rh_px.is_none()
+            || now_hand.duration_since(*last_verified_right_at) > Duration::from_millis(350)
+        {
+            *verified_right_palm = None;
+        }
+
+        if let Some(ha) = left_ha.as_ref() {
+            *verified_left_palm = Some(ha.palm_center_px);
+            *last_verified_left_at = now_hand;
+        } else if lh_px.is_none()
+            || now_hand.duration_since(*last_verified_left_at) > Duration::from_millis(350)
+        {
+            *verified_left_palm = None;
+        }
+
+        *latest_hand_analysis = right_ha.or(left_ha);
+    } else {
+        if rh_px.is_none() {
+            *verified_right_palm = None;
+        }
+        if lh_px.is_none() {
+            *verified_left_palm = None;
+        }
+    }
+
+    Some((*verified_left_palm, *verified_right_palm))
+}
+
+/// 統一派發已觸發的手勢／格子規則動作並寫入事件紀錄
+#[allow(clippy::too_many_arguments)]
+fn dispatch_triggered_gestures(
+    triggered: Vec<(String, GestureAction)>,
+    left_elbow_deg: f32,
+    right_elbow_deg: f32,
+    hand_span_m: f32,
+    latest_head_x: f32,
     gestures: &GestureSettings,
     particles: &mut ParticleSystem,
     effects: &mut EffectSettings,
     ui_action_tx: &Sender<TrayAction>,
     shared: &Arc<Mutex<SharedState>>,
     ctx: &egui::Context,
-    latest_head_x: &mut f32,
-    skeleton_overlay: &mut SkeletonOverlayInput,
 ) {
-    *latest_head_x = project_joint_to_color_px(skel.head, mirror)
-        .map(|(x, _)| x)
-        .unwrap_or(320.0);
-    let rh_px = project_joint_to_color_px(skel.hand_right, mirror);
-    let re_px = project_joint_to_color_px(skel.elbow_right, mirror);
-    let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
-    // 若已透過 21 點手部模型確認真實手掌／拳頭，優先採用模型驗證後的掌心座標（避免小手臂誤判）
-    let (left_palm_px, right_palm_px) = match verified_palms {
-        Some((lp, rp)) => (lp, rp),
-        None => (
-            project_palm_to_color_px(skel.hand_left, skel.elbow_left, mirror),
-            project_palm_to_color_px(skel.hand_right, skel.elbow_right, mirror),
-        ),
-    };
-    let dx = skel.hand_left.x - skel.hand_right.x;
-    let dy = skel.hand_left.y - skel.hand_right.y;
-    let dz = skel.hand_left.z - skel.hand_right.z;
-    let hand_span_m = (dx * dx + dy * dy + dz * dz).sqrt();
-    let hands_above_head =
-        skel.hand_left.y >= skel.head.y - 0.08 && skel.hand_right.y >= skel.head.y - 0.08;
-
-    *skeleton_overlay = SkeletonOverlayInput {
-        right_hand_px: rh_px,
-        right_elbow_px: re_px,
-        left_hand_px: lh_px,
-        left_palm_px,
-        right_palm_px,
-        hands_above_head,
-        hand_span_m,
-    };
-
-    // 若目前有任何畫面特效正在進行中，全域鎖定並重置手勢計時器，待特效結束後才允許觸發新事件
-    if particles.has_active_effect() {
-        recognizer.reset_hold_timers();
-        return;
-    }
-
-    let (left_elbow_deg, right_elbow_deg) = compute_elbow_angles_deg(skel);
-    let mut triggered = recognizer.update_grid_rules(left_palm_px, right_palm_px, gestures);
-    if triggered.is_empty() {
-        triggered = recognizer.update(skel, gestures);
-    }
     for (g_name, action) in triggered {
         match action {
             GestureAction::None => {}
@@ -483,7 +499,7 @@ fn update_skeleton_tracking_and_triggers(
                 particles.spawn_burst(kind, 14);
             }
             GestureAction::LightningStrike => {
-                particles.trigger_lightning(*latest_head_x);
+                particles.trigger_lightning(latest_head_x);
             }
             GestureAction::EnergySword => {
                 particles.trigger_sword();
@@ -549,6 +565,128 @@ fn update_skeleton_tracking_and_triggers(
         // 每幀最多僅觸發單一事件，避免同幀多個手勢／規則連環觸發
         break;
     }
+}
+
+/// 當全身 7 個關鍵點未齊全（例如僅舉起單手、另一手離開畫面）時，仍以獨立手部偵測持續追蹤掌心與格子規則
+#[allow(clippy::too_many_arguments)]
+fn update_partial_hand_tracking_and_triggers(
+    lh_px: Option<(f32, f32)>,
+    rh_px: Option<(f32, f32)>,
+    re_px: Option<(f32, f32)>,
+    verified_palms: Option<(Option<(f32, f32)>, Option<(f32, f32)>)>,
+    recognizer: &mut GestureRecognizer,
+    gestures: &GestureSettings,
+    particles: &mut ParticleSystem,
+    effects: &mut EffectSettings,
+    ui_action_tx: &Sender<TrayAction>,
+    shared: &Arc<Mutex<SharedState>>,
+    ctx: &egui::Context,
+    latest_head_x: f32,
+    skeleton_overlay: &mut SkeletonOverlayInput,
+) {
+    let (left_palm_px, right_palm_px) = verified_palms.unwrap_or((lh_px, rh_px));
+    *skeleton_overlay = SkeletonOverlayInput {
+        right_hand_px: rh_px,
+        right_elbow_px: re_px,
+        left_hand_px: lh_px,
+        left_palm_px,
+        right_palm_px,
+        hands_above_head: false,
+        hand_span_m: 0.0,
+    };
+
+    if particles.has_active_effect() {
+        recognizer.reset_hold_timers();
+        return;
+    }
+
+    let triggered = recognizer.update_grid_rules(left_palm_px, right_palm_px, gestures);
+    dispatch_triggered_gestures(
+        triggered,
+        0.0,
+        0.0,
+        0.0,
+        latest_head_x,
+        gestures,
+        particles,
+        effects,
+        ui_action_tx,
+        shared,
+        ctx,
+    );
+}
+
+/// 統一處理 Kinect 或 AI 2D 骨架投影追蹤、手勢識別與對應動作派發
+#[allow(clippy::too_many_arguments)]
+fn update_skeleton_tracking_and_triggers(
+    skel: &SkeletonSnapshot,
+    mirror: bool,
+    verified_palms: Option<(Option<(f32, f32)>, Option<(f32, f32)>)>,
+    recognizer: &mut GestureRecognizer,
+    gestures: &GestureSettings,
+    particles: &mut ParticleSystem,
+    effects: &mut EffectSettings,
+    ui_action_tx: &Sender<TrayAction>,
+    shared: &Arc<Mutex<SharedState>>,
+    ctx: &egui::Context,
+    latest_head_x: &mut f32,
+    skeleton_overlay: &mut SkeletonOverlayInput,
+) {
+    *latest_head_x = project_joint_to_color_px(skel.head, mirror)
+        .map(|(x, _)| x)
+        .unwrap_or(320.0);
+    let rh_px = project_joint_to_color_px(skel.hand_right, mirror);
+    let re_px = project_joint_to_color_px(skel.elbow_right, mirror);
+    let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
+    // 若已透過 21 點手部模型確認真實手掌／拳頭，優先採用模型驗證後的掌心座標（避免小手臂誤判）
+    let (left_palm_px, right_palm_px) = match verified_palms {
+        Some((lp, rp)) => (lp, rp),
+        None => (
+            project_palm_to_color_px(skel.hand_left, skel.elbow_left, mirror),
+            project_palm_to_color_px(skel.hand_right, skel.elbow_right, mirror),
+        ),
+    };
+    let dx = skel.hand_left.x - skel.hand_right.x;
+    let dy = skel.hand_left.y - skel.hand_right.y;
+    let dz = skel.hand_left.z - skel.hand_right.z;
+    let hand_span_m = (dx * dx + dy * dy + dz * dz).sqrt();
+    let hands_above_head =
+        skel.hand_left.y >= skel.head.y - 0.08 && skel.hand_right.y >= skel.head.y - 0.08;
+
+    *skeleton_overlay = SkeletonOverlayInput {
+        right_hand_px: rh_px,
+        right_elbow_px: re_px,
+        left_hand_px: lh_px,
+        left_palm_px,
+        right_palm_px,
+        hands_above_head,
+        hand_span_m,
+    };
+
+    // 若目前有任何畫面特效正在進行中，全域鎖定並重置手勢計時器，待特效結束後才允許觸發新事件
+    if particles.has_active_effect() {
+        recognizer.reset_hold_timers();
+        return;
+    }
+
+    let (left_elbow_deg, right_elbow_deg) = compute_elbow_angles_deg(skel);
+    let mut triggered = recognizer.update_grid_rules(left_palm_px, right_palm_px, gestures);
+    if triggered.is_empty() {
+        triggered = recognizer.update(skel, gestures);
+    }
+    dispatch_triggered_gestures(
+        triggered,
+        left_elbow_deg,
+        right_elbow_deg,
+        hand_span_m,
+        *latest_head_x,
+        gestures,
+        particles,
+        effects,
+        ui_action_tx,
+        shared,
+        ctx,
+    );
 }
 
 /// 啟動專責管理攝影機來源、`EffectsProcessor`、手勢粒子與 `VirtualCameraSession` 的背景執行緒
@@ -1023,53 +1161,24 @@ fn spawn_capture_worker(
                             latest_ai_skeleton = ai_engine.estimate_skeleton(&local_rgba, mirror);
                             if let Some(skel) = latest_ai_skeleton.as_ref() {
                                 latest_arm_pose = Some(classify_arm_poses(skel));
-                                let verified_palms = if ai_engine.has_hand_landmarks() {
-                                    let rh_px = project_joint_to_color_px(skel.hand_right, mirror);
-                                    let re_px = project_joint_to_color_px(skel.elbow_right, mirror);
-                                    let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
-                                    let le_px = project_joint_to_color_px(skel.elbow_left, mirror);
-                                    if frame_seq_counter % 2 == 0 {
-                                        let now_hand = Instant::now();
-                                        let right_ha = rh_px.and_then(|h| {
-                                            ai_engine.analyze_hand_roi(&local_rgba, h, re_px)
-                                        });
-                                        let left_ha = lh_px.and_then(|h| {
-                                            ai_engine.analyze_hand_roi(&local_rgba, h, le_px)
-                                        });
-                                        if let Some(ha) = right_ha.as_ref() {
-                                            verified_right_palm = Some(ha.palm_center_px);
-                                            last_verified_right_at = now_hand;
-                                        } else if rh_px.is_none()
-                                            || now_hand.duration_since(last_verified_right_at)
-                                                > Duration::from_millis(350)
-                                        {
-                                            verified_right_palm = None;
-                                        }
-                                        if let Some(ha) = left_ha.as_ref() {
-                                            verified_left_palm = Some(ha.palm_center_px);
-                                            last_verified_left_at = now_hand;
-                                        } else if lh_px.is_none()
-                                            || now_hand.duration_since(last_verified_left_at)
-                                                > Duration::from_millis(350)
-                                        {
-                                            verified_left_palm = None;
-                                        }
-                                        latest_hand_analysis = right_ha.or(left_ha);
-                                    } else {
-                                        if rh_px.is_none() {
-                                            verified_right_palm = None;
-                                        }
-                                        if lh_px.is_none() {
-                                            verified_left_palm = None;
-                                        }
-                                    }
-                                    Some((verified_left_palm, verified_right_palm))
-                                } else {
-                                    verified_left_palm = None;
-                                    verified_right_palm = None;
-                                    latest_hand_analysis = None;
-                                    None
-                                };
+                                let rh_px = project_joint_to_color_px(skel.hand_right, mirror);
+                                let re_px = project_joint_to_color_px(skel.elbow_right, mirror);
+                                let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
+                                let le_px = project_joint_to_color_px(skel.elbow_left, mirror);
+                                let verified_palms = evaluate_verified_palms(
+                                    &mut ai_engine,
+                                    &local_rgba,
+                                    frame_seq_counter,
+                                    lh_px,
+                                    le_px,
+                                    rh_px,
+                                    re_px,
+                                    &mut verified_left_palm,
+                                    &mut verified_right_palm,
+                                    &mut last_verified_left_at,
+                                    &mut last_verified_right_at,
+                                    &mut latest_hand_analysis,
+                                );
                                 update_skeleton_tracking_and_triggers(
                                     skel,
                                     mirror,
@@ -1085,11 +1194,38 @@ fn spawn_capture_worker(
                                     &mut skeleton_overlay,
                                 );
                             } else {
+                                // 若僅舉起單手（另一手離開畫面或被遮擋），仍沿用獨立關節與 21 點手部模型持續追蹤掌心
                                 latest_arm_pose = None;
-                                latest_hand_analysis = None;
-                                verified_left_palm = None;
-                                verified_right_palm = None;
-                                skeleton_overlay = SkeletonOverlayInput::default();
+                                let pose = ai_engine.latest_avatar_pose();
+                                let verified_palms = evaluate_verified_palms(
+                                    &mut ai_engine,
+                                    &local_rgba,
+                                    frame_seq_counter,
+                                    pose.hand_left_px,
+                                    pose.elbow_left_px,
+                                    pose.hand_right_px,
+                                    pose.elbow_right_px,
+                                    &mut verified_left_palm,
+                                    &mut verified_right_palm,
+                                    &mut last_verified_left_at,
+                                    &mut last_verified_right_at,
+                                    &mut latest_hand_analysis,
+                                );
+                                update_partial_hand_tracking_and_triggers(
+                                    pose.hand_left_px,
+                                    pose.hand_right_px,
+                                    pose.elbow_right_px,
+                                    verified_palms,
+                                    &mut recognizer,
+                                    &gestures,
+                                    &mut particles,
+                                    &mut effects,
+                                    &ui_action_tx,
+                                    &shared,
+                                    &ctx,
+                                    latest_head_x,
+                                    &mut skeleton_overlay,
+                                );
                             }
                         } else {
                             latest_ai_skeleton = None;
