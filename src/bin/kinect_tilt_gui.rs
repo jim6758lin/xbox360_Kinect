@@ -1453,6 +1453,7 @@ fn connect_source<'a>(
                 if let Ok(mut st) = shared.lock() {
                     st.connection = ConnectionState::Error("找不到 Kinect10.dll".to_string());
                     st.last_message = "此電腦未安裝 Kinect SDK v1.8，請改選一般 Webcam".to_string();
+                    push_ai_log(&mut st, "【連線錯誤】找不到 Kinect10.dll（未安裝 Kinect SDK v1.8）".to_string());
                 }
                 ctx.request_repaint();
                 return;
@@ -1472,6 +1473,7 @@ fn connect_source<'a>(
                 Ok(s) => s,
                 Err(e) => {
                     if let Ok(mut st) = shared.lock() {
+                        push_ai_log(&mut st, format!("【連線錯誤】{}", e));
                         st.connection = ConnectionState::Error(e.clone());
                         st.last_message = e;
                     }
@@ -1483,11 +1485,12 @@ fn connect_source<'a>(
             if let Err((hr, msg)) = sensor.open_color_stream() {
                 if let Ok(mut st) = shared.lock() {
                     if hr == E_NUI_DEVICE_IN_USE {
+                        let busy = "Kinect 正被舊版 kinect_webcam 或其他程式使用，請先關閉該來源".to_string();
+                        push_ai_log(&mut st, format!("【連線錯誤】{}", busy));
                         st.connection = ConnectionState::BusyInUse;
-                        st.last_message =
-                            "Kinect 正被舊版 kinect_webcam 或其他程式使用，請先關閉該來源"
-                                .to_string();
+                        st.last_message = busy;
                     } else {
+                        push_ai_log(&mut st, format!("【連線錯誤】{}", msg));
                         st.connection = ConnectionState::Error(msg.clone());
                         st.last_message = msg;
                     }
@@ -1522,6 +1525,7 @@ fn connect_source<'a>(
                 }
                 Err(err) => {
                     if let Ok(mut st) = shared.lock() {
+                        push_ai_log(&mut st, format!("【連線錯誤】{}", err));
                         st.connection = ConnectionState::Error(err.clone());
                         st.last_message = err;
                     }
@@ -2342,6 +2346,15 @@ impl KinectTiltApp {
                                     st.ai_gesture_logs.clear();
                                 }
                             }
+                            if ui.small_button("📋 複製全部 LOG").clicked() {
+                                let all_text = ai_logs.iter().cloned().collect::<Vec<_>>().join("\n");
+                                ui.ctx().copy_text(all_text);
+                            }
+                            if let ConnectionState::Error(err_msg) = conn {
+                                if ui.small_button("📋 複製錯誤").clicked() {
+                                    ui.ctx().copy_text(err_msg.clone());
+                                }
+                            }
                         });
                     });
 
@@ -2368,9 +2381,13 @@ impl KinectTiltApp {
                                 );
                             } else {
                                 for line in ai_logs {
-                                    let (text_color, is_bold) = if line.contains("【身體手勢】") {
+                                    let (text_color, is_bold) = if line.contains("【連線錯誤】") {
+                                        (egui::Color32::from_rgb(248, 113, 113), true)
+                                    } else if line.contains("【身體手勢】") {
                                         // 符合定義且有設定對應特效並實際觸發時，以亮金黃色粗體凸顯
                                         (egui::Color32::from_rgb(251, 191, 36), true)
+                                    } else if line.contains("【臉部表情】") {
+                                        (egui::Color32::from_rgb(244, 114, 182), false)
                                     } else if line.contains("【手指手勢】") {
                                         (egui::Color32::from_rgb(56, 189, 248), false)
                                     } else if line.contains("【手部位置】") {
@@ -2385,7 +2402,7 @@ impl KinectTiltApp {
                                     if is_bold {
                                         rt = rt.strong();
                                     }
-                                    ui.label(rt);
+                                    ui.add(egui::Label::new(rt).selectable(true));
                                 }
                             }
                         });
