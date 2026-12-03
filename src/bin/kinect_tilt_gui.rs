@@ -220,6 +220,8 @@ struct SharedState {
     started_at: Instant,
     ai_gesture_live_status: String,
     ai_gesture_logs: VecDeque<String>,
+    preview_left_palm_px: Option<(f32, f32)>,
+    preview_right_palm_px: Option<(f32, f32)>,
 }
 
 /// 寫入一筆帶有時間戳記的 ONNX Runtime 手勢／關節偵測 LOG（最多保留 80 筆）
@@ -268,6 +270,8 @@ impl Default for SharedState {
             started_at: Instant::now(),
             ai_gesture_live_status: "等待偵測骨架與手部關節...".to_string(),
             ai_gesture_logs: VecDeque::with_capacity(80),
+            preview_left_palm_px: None,
+            preview_right_palm_px: None,
         }
     }
 }
@@ -1225,6 +1229,8 @@ fn spawn_capture_worker(
                         }
 
                         // 更新即時手臂／手指關節／九宮格掌心或拳頭位置遙測列與 LOG 紀錄
+                        st.preview_left_palm_px = skeleton_overlay.left_palm_px;
+                        st.preview_right_palm_px = skeleton_overlay.right_palm_px;
                         let left_cell = skeleton_overlay.left_palm_px.map(px_to_grid_cell);
                         let right_cell = skeleton_overlay.right_palm_px.map(px_to_grid_cell);
                         if (left_cell.is_some() || right_cell.is_some())
@@ -2300,6 +2306,36 @@ impl KinectTiltApp {
                                     egui::Color32::from_rgba_unmultiplied(255, 255, 255, 165),
                                 );
                             }
+                        }
+
+                        // 若開啟九宮格或偵測到掌心位置，僅於「控制中心預覽畫布」疊加半透明流動氣功定位光暈（L 藍色、R 紅色），絕不影響對外串流畫面
+                        let (preview_l, preview_r) = self
+                            .shared
+                            .lock()
+                            .map(|st| (st.preview_left_palm_px, st.preview_right_palm_px))
+                            .unwrap_or((None, None));
+                        let time_s = ui.input(|i| i.time);
+                        if let Some(lp) = preview_l {
+                            draw_qi_palm_aura(
+                                ui.painter(),
+                                rect,
+                                lp,
+                                "L",
+                                (56, 189, 248),
+                                (215, 245, 255),
+                                time_s,
+                            );
+                        }
+                        if let Some(rp) = preview_r {
+                            draw_qi_palm_aura(
+                                ui.painter(),
+                                rect,
+                                rp,
+                                "R",
+                                (248, 65, 80),
+                                (255, 220, 195),
+                                time_s + 1.3,
+                            );
                         }
                     }
                 } else {
@@ -4740,6 +4776,101 @@ impl eframe::App for KinectTiltApp {
             let _ = handle.join();
         }
     }
+}
+
+/// 僅於預覽畫布疊加半透明流動氣功光暈定位點（L=藍色氣流、R=紅色氣流，並高亮目前命中九宮格）
+fn draw_qi_palm_aura(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    palm_px: (f32, f32),
+    label: &str,
+    base_rgb: (u8, u8, u8),
+    core_rgb: (u8, u8, u8),
+    time_s: f64,
+) {
+    // 1. 高亮目前掌心所在的九宮格框線
+    let cell = px_to_grid_cell(palm_px);
+    let col = ((cell - 1) % 3) as f32;
+    let row = ((cell - 1) / 3) as f32;
+    let cell_w = rect.width() / 3.0;
+    let cell_h = rect.height() / 3.0;
+    let cell_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + col * cell_w + 2.0, rect.top() + row * cell_h + 2.0),
+        egui::vec2(cell_w - 4.0, cell_h - 4.0),
+    );
+    painter.rect_stroke(
+        cell_rect,
+        egui::CornerRadius::same(4),
+        egui::Stroke::new(
+            2.0_f32,
+            egui::Color32::from_rgba_unmultiplied(base_rgb.0, base_rgb.1, base_rgb.2, 115),
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    // 2. 換算預覽畫布中心座標
+    let cx = rect.left() + (palm_px.0 / COLOR_WIDTH as f32) * rect.width();
+    let cy = rect.top() + (palm_px.1 / COLOR_HEIGHT as f32) * rect.height();
+    let center = egui::pos2(cx, cy);
+    let t = time_s as f32;
+    let pulse = (t * 4.5).sin() * 0.14 + 1.0;
+
+    // 3. 多層半透明發光光暈
+    for (r, alpha) in [(32.0 * pulse, 24u8), (22.0 * pulse, 46u8), (13.0, 92u8)] {
+        painter.circle_filled(
+            center,
+            r,
+            egui::Color32::from_rgba_unmultiplied(base_rgb.0, base_rgb.1, base_rgb.2, alpha),
+        );
+    }
+
+    // 4. 氣流旋渦與向上升騰流光（7 道半透明流光絲帶）
+    for i in 0..7 {
+        let phase = t * 3.4 + (i as f32) * (std::f32::consts::TAU / 7.0);
+        let orbit_r = 16.0 + (t * 2.5 + i as f32).sin() * 4.5;
+        let p1 = egui::pos2(
+            cx + phase.cos() * orbit_r,
+            cy + phase.sin() * orbit_r * 0.78 - 3.0,
+        );
+        let p0 = egui::pos2(
+            cx + (phase - 0.55).cos() * (orbit_r + 3.0),
+            cy + (phase - 0.55).sin() * (orbit_r + 3.0) * 0.78 + 5.0,
+        );
+        painter.line_segment(
+            [p0, p1],
+            egui::Stroke::new(
+                2.2_f32,
+                egui::Color32::from_rgba_unmultiplied(core_rgb.0, core_rgb.1, core_rgb.2, 130),
+            ),
+        );
+        painter.circle_filled(
+            p1,
+            3.2,
+            egui::Color32::from_rgba_unmultiplied(base_rgb.0, base_rgb.1, base_rgb.2, 150),
+        );
+    }
+
+    // 5. 核心氣團與清晰 L / R 標記
+    painter.circle_filled(
+        center,
+        7.5,
+        egui::Color32::from_rgba_unmultiplied(core_rgb.0, core_rgb.1, core_rgb.2, 195),
+    );
+    painter.circle_stroke(
+        center,
+        10.5,
+        egui::Stroke::new(
+            1.6_f32,
+            egui::Color32::from_rgba_unmultiplied(base_rgb.0, base_rgb.1, base_rgb.2, 220),
+        ),
+    );
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        egui::Color32::from_rgb(15, 23, 42),
+    );
 }
 
 /// 呼叫 Windows 原生檔案選擇對話框（供選擇背景圖片/影片或應用程式）
