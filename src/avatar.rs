@@ -179,6 +179,7 @@ pub struct AvatarSettings {
     pub custom_head_png: String,
     pub vrm_model_path: String,
     pub builtin_3d_model: crate::avatar_3d::Builtin3DModelKind,
+    pub keep_real_head_in_3d: bool,
     pub head_scale: f32,
     pub head_y_offset: f32,
     pub outfit_scale: f32,
@@ -196,6 +197,7 @@ impl Default for AvatarSettings {
             custom_head_png: String::new(),
             vrm_model_path: String::new(),
             builtin_3d_model: crate::avatar_3d::Builtin3DModelKind::CyberGuardian,
+            keep_real_head_in_3d: false,
             head_scale: 1.0,
             head_y_offset: 0.0,
             outfit_scale: 1.0,
@@ -305,12 +307,17 @@ impl AvatarProcessor {
         }
     }
 
-    /// 判斷目前設定是否需要前景去背遮罩（全身替身或「頭套＋換裝」聯動模式皆直接以背景覆蓋，不需去背遮罩）
+    /// 判斷目前設定是否需要前景去背遮罩（若 3D 模式開啟「保留本人真實頭部」，亦需前景遮罩裁切乾淨人頭）
     pub fn needs_fg_mask(settings: &AvatarSettings) -> bool {
+        if !settings.enabled {
+            return false;
+        }
+        if settings.full_body_avatar == FullBodyAvatarKind::Model3D {
+            return settings.keep_real_head_in_3d;
+        }
         let combo_virtual_avatar =
             settings.head_mask != HeadMaskKind::None && settings.outfit != OutfitOverlayKind::None;
-        settings.enabled
-            && settings.full_body_avatar == FullBodyAvatarKind::None
+        settings.full_body_avatar == FullBodyAvatarKind::None
             && !combo_virtual_avatar
             && (settings.silhouette_material != SilhouetteMaterial::Normal || settings.enable_clones)
     }
@@ -401,6 +408,12 @@ impl AvatarProcessor {
         // 1. 若啟用「全身虛擬角色替身」：直接以純淨背景（離席背景／虛擬背景）覆蓋整張畫面，
         //    完全不出現真人本體與去背邊緣抖動，再由全身虛擬偶依骨架即時演出
         if settings.full_body_avatar != FullBodyAvatarKind::None {
+            let keep_real_head = settings.full_body_avatar == FullBodyAvatarKind::Model3D
+                && settings.keep_real_head_in_3d;
+            if keep_real_head {
+                // 先保留原始真人畫面，供無頭 3D 機甲合成後再貼回本人真實頭部與脖子
+                self.src_copy.copy_from_slice(rgba);
+            }
             replace_entire_frame_with_bg(rgba, bg_rgba);
             let effective_pose = self.resolve_pose_with_fallback(self.smooth_pose);
             self.has_avatar_fg_mask = true;
@@ -408,12 +421,11 @@ impl AvatarProcessor {
                 self.avatar_fg_mask.fill(0);
                 if let Ok(renderer) = self.ensure_3d_renderer() {
                     if let Some(frame3d) =
-                        renderer.render_rgba(&effective_pose, hand_gesture, elapsed)
+                        renderer.render_rgba(&effective_pose, hand_gesture, keep_real_head, elapsed)
                     {
                         crate::avatar_3d::composite_3d_rgba_over_frame(rgba, frame3d);
                     }
                 }
-                // 由已渲染的 3D 影格或與背景差異取得 3D 角色遮罩，避免借用衝突
                 if let Some(renderer) = self.renderer_3d.as_ref() {
                     for (m, px) in self
                         .avatar_fg_mask
@@ -425,6 +437,28 @@ impl AvatarProcessor {
                     self.last_rendered_pose = Some(renderer.projected_pose());
                 } else {
                     self.last_rendered_pose = Some(effective_pose);
+                }
+                if keep_real_head {
+                    let head_center = self
+                        .smooth_head
+                        .or(effective_pose.head_px)
+                        .unwrap_or((320.0, 165.0));
+                    let head_rx =
+                        (self.smooth_shoulder_w * 0.44 * settings.head_scale.clamp(0.7, 1.6))
+                            .clamp(38.0, 120.0);
+                    let shoulder_y = effective_pose
+                        .shoulder_center_px
+                        .map(|s| s.1)
+                        .unwrap_or(head_center.1 + head_rx * 1.45);
+                    composite_real_head_cutout(
+                        rgba,
+                        &self.src_copy,
+                        fg_mask,
+                        &mut self.avatar_fg_mask,
+                        head_center,
+                        head_rx,
+                        shoulder_y,
+                    );
                 }
             } else {
                 // 2D/體素全身偶：先保留純背景快照，繪製後比對差異產生角色輪廓遮罩
@@ -1654,6 +1688,60 @@ fn draw_oriented_glove(
         // 戰術手套護指節橫條
         let guard_p = (hand.0 + ux * size * 0.12, hand.1 + uy * size * 0.12);
         draw_filled_circle(rgba, guard_p.0, guard_p.1, size * 0.16, [68, 74, 82], 1.0);
+    }
+}
+
+/// 將原始影像中的本人真實頭部＋脖子羽化裁切貼回無頭 3D 機甲領口之上（並同步寫入角色輪廓遮罩）
+fn composite_real_head_cutout(
+    dst_rgba: &mut [u8],
+    real_rgba: &[u8],
+    fg_mask: Option<&[u8]>,
+    avatar_mask_out: &mut [u8],
+    head_center: (f32, f32),
+    rx: f32,
+    shoulder_y: f32,
+) {
+    let cx = head_center.0;
+    let cy = head_center.1 - rx * 0.08;
+    let ry = (rx * 1.28).max(46.0);
+    let max_y = (shoulder_y + rx * 0.10).min((VCAM_HEIGHT - 1) as f32);
+    let min_x = (cx - rx * 1.15).floor().max(0.0) as usize;
+    let max_x = (cx + rx * 1.15).ceil().min((VCAM_WIDTH - 1) as f32) as usize;
+    let min_y = (cy - ry * 1.25).floor().max(0.0) as usize;
+    let max_y_i = max_y.ceil().max(0.0).min((VCAM_HEIGHT - 1) as f32) as usize;
+
+    let valid_mask = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT);
+    for y in min_y..=max_y_i {
+        let dy = (y as f32 - cy) / ry;
+        // 底部接近領口處略為收窄並羽化，讓真人頸部自然銜接 3D 機甲護頸
+        let neck_fade = if y as f32 > shoulder_y - rx * 0.25 {
+            ((max_y - y as f32) / (rx * 0.35)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for x in min_x..=max_x {
+            let dx = (x as f32 - cx) / rx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= 1.12 {
+                continue;
+            }
+            let ell_alpha = ((1.12 - dist) / 0.24).clamp(0.0, 1.0) * neck_fade;
+            let idx = y * VCAM_WIDTH + x;
+            let fg_alpha = valid_mask
+                .map(|m| (m[idx] as f32 / 255.0).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            let a = (ell_alpha * fg_alpha).clamp(0.0, 1.0);
+            if a <= 0.02 {
+                continue;
+            }
+            let p = idx * 4;
+            let inv = 1.0 - a;
+            dst_rgba[p] = (real_rgba[p] as f32 * a + dst_rgba[p] as f32 * inv) as u8;
+            dst_rgba[p + 1] = (real_rgba[p + 1] as f32 * a + dst_rgba[p + 1] as f32 * inv) as u8;
+            dst_rgba[p + 2] = (real_rgba[p + 2] as f32 * a + dst_rgba[p + 2] as f32 * inv) as u8;
+            dst_rgba[p + 3] = 255;
+            avatar_mask_out[idx] = avatar_mask_out[idx].max((a * 255.0) as u8);
+        }
     }
 }
 

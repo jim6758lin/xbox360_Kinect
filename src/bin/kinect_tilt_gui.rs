@@ -4289,6 +4289,16 @@ impl KinectTiltApp {
                                 });
                         });
                         ui.add_space(4.0);
+                        if ui
+                            .checkbox(
+                                &mut self.config.avatar.keep_real_head_in_3d,
+                                "🧑 保留本人真實頭部（僅身體穿戴 3D 機甲）",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if ui.button("📂 載入 VRM / GLB 模型...").clicked() {
                                 if let Some(path) = pick_vrm_or_glb_model() {

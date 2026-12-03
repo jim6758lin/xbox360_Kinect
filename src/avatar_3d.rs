@@ -21,6 +21,7 @@ use wgpu::util::DeviceExt;
 pub enum Builtin3DModelKind {
     #[default]
     CyberGuardian,
+    GundamStyle,
     ClassicMecha,
 }
 
@@ -29,6 +30,7 @@ impl Builtin3DModelKind {
     pub fn all_with_labels() -> &'static [(Builtin3DModelKind, &'static str)] {
         &[
             (Builtin3DModelKind::CyberGuardian, "✨ 高精細 3D 賽博守護者"),
+            (Builtin3DModelKind::GundamStyle, "🛡️ 高精細 3D 蒼穹鋼彈機甲"),
             (Builtin3DModelKind::ClassicMecha, "🤖 經典 3D 方塊機甲"),
         ]
     }
@@ -216,6 +218,8 @@ struct GpuPrimitive {
     double_sided: bool,
     /// 若無蒙皮（靜態節點網格），記錄所屬節點索引作為剛體跟隨
     rigid_node: Option<usize>,
+    /// 是否屬於頭部網格（開啟「保留本人真實頭部」時自動隱藏）
+    is_head: bool,
 }
 
 /// 已載入至 GPU 的完整 3D 模型與骨架
@@ -652,6 +656,9 @@ impl Avatar3DRenderer {
             Builtin3DModelKind::CyberGuardian => {
                 Self::build_builtin_cyber_guardian_model(device, mat_layout, white_view, sampler)
             }
+            Builtin3DModelKind::GundamStyle => {
+                Self::build_builtin_gundam_model(device, mat_layout, white_view, sampler)
+            }
             Builtin3DModelKind::ClassicMecha => {
                 Self::build_builtin_mecha_model(device, mat_layout, white_view, sampler)
             }
@@ -854,6 +861,7 @@ impl Avatar3DRenderer {
                     alpha_blend,
                     double_sided: mat.double_sided(),
                     rigid_node,
+                    is_head: rigid_node.is_some() && rigid_node == humanoid.head,
                 });
             }
         }
@@ -862,17 +870,17 @@ impl Avatar3DRenderer {
             return Err("模型中找不到可渲染的三角網格".to_string());
         }
 
-        // 依頭骨／胸骨或包圍盒自動對準視訊上半身鏡頭
+        // 依頭骨／胸骨或包圍盒自動對準視訊上半身鏡頭（與真人視訊構圖一致）
         let height = (max_pt.y - min_pt.y).max(0.2);
         let focus_y = if let (Some(h), Some(c)) = (humanoid.head, humanoid.chest.or(humanoid.spine))
         {
             let hy = rest_world_mats[h].w_axis.y;
             let cy = rest_world_mats[c].w_axis.y;
-            (hy * 0.52 + cy * 0.48).clamp(min_pt.y, max_pt.y)
+            (hy * 0.35 + cy * 0.65).clamp(min_pt.y, max_pt.y)
         } else {
-            min_pt.y + height * 0.68
+            min_pt.y + height * 0.76
         };
-        let camera_dist = (height * 1.32).max(0.5);
+        let camera_dist = (height * 0.92).max(0.45);
         let model_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -915,10 +923,20 @@ impl Avatar3DRenderer {
         &mut self,
         pose: &AvatarPoseInput,
         hand_gesture: Option<&str>,
+        hide_head: bool,
         time_sec: f32,
     ) -> Option<&[u8]> {
-        // 1. 根據 2D 骨架關節計算每根人形骨骼的旋轉與根節點位移
-        let local_overrides = self.compute_pose_overrides(pose, time_sec);
+        // 先計算動態相機距離（精準鎖定上半身構圖與肩寬比例）
+        let target_scale = if pose.shoulder_width_px > 20.0 {
+            (pose.shoulder_width_px / 145.0).clamp(0.75, 1.38)
+        } else {
+            1.0
+        };
+        self.smooth_size_scale = self.smooth_size_scale * 0.85 + target_scale * 0.15;
+        let dyn_dist = self.model.camera_dist / self.smooth_size_scale;
+
+        // 1. 根據 2D 骨架關節計算每根人形骨骼的旋轉與根節點對齊位移
+        let local_overrides = self.compute_pose_overrides(pose, dyn_dist, time_sec);
         let (world_mats, _) = Self::compute_world_transforms(
             &self.model.nodes,
             &self.model.topo_order,
@@ -926,27 +944,27 @@ impl Avatar3DRenderer {
         );
 
         let mut joint_palette = vec![Mat4::IDENTITY.to_cols_array_2d(); MAX_JOINTS];
+        let head_node = self.model.humanoid.head;
         for (slot, &node_idx) in self.model.skin_joints.iter().take(MAX_JOINTS).enumerate() {
             let ibm = self.model.inverse_bind_matrices[slot];
-            joint_palette[slot] = (world_mats[node_idx] * ibm).to_cols_array_2d();
+            let mut m = world_mats[node_idx] * ibm;
+            if hide_head && Some(node_idx) == head_node {
+                // 對於外部未拆頭網格的 VRM/GLB，保留本人頭部時亦將 3D 頭骨縮至極小
+                m = world_mats[node_idx]
+                    * Mat4::from_scale(Vec3::splat(0.001))
+                    * ibm;
+            }
+            joint_palette[slot] = m.to_cols_array_2d();
         }
         self.queue
             .write_buffer(&self.joints_buffer, 0, bytemuck::cast_slice(&joint_palette));
 
-        // 2. 設定透視投影與三點打光（依真人肩寬動態縮放相機距離，使 3D 角色大小與本人一致）
-        let target_scale = if pose.shoulder_width_px > 20.0 {
-            (pose.shoulder_width_px / 135.0).clamp(0.55, 1.55)
-        } else {
-            1.0
-        };
-        self.smooth_size_scale = self.smooth_size_scale * 0.85 + target_scale * 0.15;
-        let dyn_dist = self.model.camera_dist / self.smooth_size_scale;
-
+        // 2. 設定透視投影與三點打光
         let aspect = VCAM_WIDTH as f32 / VCAM_HEIGHT as f32;
         let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect, 0.05, 50.0);
         let cam_pos = Vec3::new(
             0.0,
-            self.model.focus_y + self.model.body_scale * 0.03,
+            self.model.focus_y + self.model.body_scale * 0.015,
             self.model.facing_z * dyn_dist,
         );
         let view = Mat4::look_at_rh(
@@ -1038,7 +1056,7 @@ impl Avatar3DRenderer {
 
             for is_blend_pass in [false, true] {
                 for prim in &self.model.primitives {
-                    if prim.alpha_blend != is_blend_pass {
+                    if prim.alpha_blend != is_blend_pass || (hide_head && prim.is_head) {
                         continue;
                     }
                     // 若為無蒙皮剛體網格，暫時寫入 slot 0 的剛體變換不適用，僅對有蒙皮網格套用
@@ -1105,10 +1123,11 @@ impl Avatar3DRenderer {
         }
     }
 
-    /// 計算由 `AvatarPoseInput` 映射到 3D 骨骼的局部覆寫變換清單
+    /// 計算由 `AvatarPoseInput` 映射到 3D 骨骼的局部覆寫變換清單（精準對齊肩膀畫面位置）
     fn compute_pose_overrides(
         &mut self,
         pose: &AvatarPoseInput,
+        dyn_dist: f32,
         time_sec: f32,
     ) -> Vec<Option<(Vec3, Quat)>> {
         let mut overrides = vec![None; self.model.nodes.len()];
@@ -1116,12 +1135,14 @@ impl Avatar3DRenderer {
         let fz = self.model.facing_z;
         let scale = self.model.body_scale;
 
-        // 呼吸微動與軀幹水平移動
-        let breath = (time_sec * 2.1).sin() * 0.008 * scale;
+        // 依目前透視投影視錐精準計算世界座標偏移，使 3D 胸肩與真人肩膀重合
+        let visible_h = 2.0 * dyn_dist * 19.0_f32.to_radians().tan();
+        let visible_w = visible_h * (VCAM_WIDTH as f32 / VCAM_HEIGHT as f32);
+        let breath = (time_sec * 2.1).sin() * 0.005 * scale;
         let target_root = if let Some((sx, sy)) = pose.shoulder_center_px {
-            let nx = ((sx - 320.0) / 320.0).clamp(-0.65, 0.65) * fz;
-            let ny = ((220.0 - sy) / 240.0).clamp(-0.45, 0.45);
-            Vec3::new(nx * scale * 0.38, ny * scale * 0.22 + breath, 0.0)
+            let wx = ((sx - 320.0) / VCAM_WIDTH as f32) * visible_w * fz;
+            let wy = ((255.0 - sy) / VCAM_HEIGHT as f32) * visible_h;
+            Vec3::new(wx.clamp(-0.45, 0.45), wy.clamp(-0.32, 0.32) + breath, 0.0)
         } else {
             Vec3::new(0.0, breath, 0.0)
         };
@@ -1548,20 +1569,49 @@ impl Avatar3DRenderer {
             contents: bytemuck::cast_slice(verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("builtin_3d_ib"),
-            contents: bytemuck::cast_slice(indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let material_bind_group = Self::create_material_bind_group(
-            device,
-            mat_layout,
-            white_view,
-            sampler,
-            [1.0, 1.0, 1.0, 1.0],
-            0.0,
-            false,
-        );
+
+        // 自動將頭部骨骼 (joint=4) 與身體拆分為兩個圖元，支援「保留本人真實頭部」模式
+        let mut body_indices = Vec::with_capacity(indices.len());
+        let mut head_indices = Vec::new();
+        for tri in indices.chunks_exact(3) {
+            if verts[tri[0] as usize].joint_ids[0] == 4 {
+                head_indices.extend_from_slice(tri);
+            } else {
+                body_indices.extend_from_slice(tri);
+            }
+        }
+
+        let mut primitives = Vec::new();
+        for (sub_indices, is_head) in [(body_indices, false), (head_indices, true)] {
+            if sub_indices.is_empty() {
+                continue;
+            }
+            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("builtin_3d_ib"),
+                contents: bytemuck::cast_slice(&sub_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let mat_bg = Self::create_material_bind_group(
+                device,
+                mat_layout,
+                white_view,
+                sampler,
+                [1.0, 1.0, 1.0, 1.0],
+                0.0,
+                false,
+            );
+            primitives.push(GpuPrimitive {
+                vertex_buffer: vertex_buffer.clone(),
+                index_buffer: ib,
+                index_count: sub_indices.len() as u32,
+                material_bind_group: mat_bg,
+                alpha_blend: false,
+                double_sided: false,
+                rigid_node: None,
+                is_head,
+            });
+        }
+
         GpuModel {
             name: name.to_string(),
             nodes,
@@ -1587,17 +1637,9 @@ impl Avatar3DRenderer {
                 right_upper_leg: Some(13),
                 right_lower_leg: Some(14),
             },
-            primitives: vec![GpuPrimitive {
-                vertex_buffer,
-                index_buffer,
-                index_count: indices.len() as u32,
-                material_bind_group,
-                alpha_blend: false,
-                double_sided: false,
-                rigid_node: None,
-            }],
-            focus_y: 1.18,
-            camera_dist: 2.35,
+            primitives,
+            focus_y: 1.38,
+            camera_dist: 1.48,
             facing_z: 1.0,
             body_scale: 1.65,
         }
@@ -1787,6 +1829,141 @@ impl Avatar3DRenderer {
         )
     }
 
+    /// 幾何輔助：於指定骨骼加入銳利稜角裝甲盒（鋼彈機甲與方塊機甲共用）
+    #[allow(clippy::too_many_arguments)]
+    fn append_armor_box(
+        verts: &mut Vec<Vertex3D>,
+        indices: &mut Vec<u32>,
+        rest_world_mats: &[Mat4],
+        joint: usize,
+        center: Vec3,
+        half: Vec3,
+        color: [f32; 4],
+    ) {
+        let world_c = rest_world_mats[joint].w_axis.truncate() + center;
+        let base = verts.len() as u32;
+        let faces: &[([f32; 3], [[f32; 3]; 4])] = &[
+            ([0.0, 0.0, 1.0], [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]]),
+            ([0.0, 0.0, -1.0], [[1.0, -1.0, -1.0], [-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0]]),
+            ([1.0, 0.0, 0.0], [[1.0, -1.0, 1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0]]),
+            ([-1.0, 0.0, 0.0], [[-1.0, -1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0]]),
+            ([0.0, 1.0, 0.0], [[-1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0]]),
+            ([0.0, -1.0, 0.0], [[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0]]),
+        ];
+        for (fi, (n, corners)) in faces.iter().enumerate() {
+            let v0 = base + (fi * 4) as u32;
+            for c in corners {
+                let p = world_c + Vec3::new(c[0] * half.x, c[1] * half.y, c[2] * half.z);
+                verts.push(Vertex3D {
+                    pos: p.to_array(),
+                    normal: *n,
+                    uv: [0.0, 0.0],
+                    color,
+                    joint_ids: [joint as u32, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
+            indices.extend_from_slice(&[v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3]);
+        }
+    }
+
+    /// 建構內建鋼彈風格高精細 3D 機甲：🛡️ 高精細 3D 蒼穹鋼彈機甲（經典紅白藍金配色、V 字天線、胸口散熱孔與雙光束軍刀翼）
+    fn build_builtin_gundam_model(
+        device: &wgpu::Device,
+        mat_layout: &wgpu::BindGroupLayout,
+        white_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> GpuModel {
+        let (nodes, topo_order, rest_world_mats, rest_world_rots, skin_joints, inverse_bind_matrices) =
+            Self::build_standard_15_bone_rig();
+
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+
+        let g_white = [0.94, 0.96, 0.99, 1.0];
+        let g_blue = [0.11, 0.30, 0.76, 1.0];
+        let g_red = [0.84, 0.16, 0.20, 1.0];
+        let g_yellow = [0.99, 0.80, 0.18, 1.0];
+        let g_frame = [0.18, 0.21, 0.27, 1.0];
+        let g_eye = [0.22, 0.96, 0.92, 1.0];
+
+        // 1. 裙甲與紅色核心腰腹（hips=0, spine=1）
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 0, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.145, 0.07, 0.095), g_white);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 0, Vec3::new(0.0, 0.01, 0.098), Vec3::new(0.036, 0.055, 0.018), g_red);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 0, Vec3::new(0.0, 0.03, 0.112), Vec3::new(0.022, 0.022, 0.010), g_yellow);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 1, Vec3::new(0.0, 0.075, 0.0), Vec3::new(0.125, 0.095, 0.088), g_red);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 1, Vec3::new(0.0, 0.08, 0.092), Vec3::new(0.055, 0.06, 0.015), g_frame);
+
+        // 2. 鋼彈皇家藍胸甲、雙黃散熱進氣口、紅色駕駛艙蓋與雙翼＋光束軍刀背包（chest=2, neck=3）
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(0.0, 0.06, 0.0), Vec3::new(0.185, 0.125, 0.115), g_blue);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(0.0, 0.05, 0.118), Vec3::new(0.042, 0.075, 0.024), g_red);
+        // 雙側黃色進氣散熱口與白色高領護頸
+        for side in [-1.0f32, 1.0] {
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.105, 0.065, 0.112), Vec3::new(0.042, 0.032, 0.018), g_yellow);
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.075, 0.165, 0.02), Vec3::new(0.026, 0.035, 0.068), g_white);
+            // 背後噴射背包、光束軍刀柄與藍白自由雙翼
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.09, 0.12, -0.11), Vec3::new(side * 0.16, 0.27, -0.17), 0.014, 0.011, 10, g_white);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.07, 0.09, -0.12), Vec3::new(side * 0.34, 0.26, -0.22), 0.040, 0.012, 8, g_blue);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.07, 0.04, -0.12), Vec3::new(side * 0.30, 0.14, -0.20), 0.028, 0.008, 8, g_white);
+        }
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(0.0, 0.06, -0.12), Vec3::new(0.11, 0.10, 0.045), g_frame);
+        Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 3, Vec3::new(0.0, -0.02, 0.0), Vec3::new(0.0, 0.09, 0.0), 0.050, 0.044, 12, g_frame);
+
+        // 3. 鋼彈頭部（白色頭盔、紅色頭頂感應器、金色 V 字天線與發光雙眼）（head=4）
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.11, 0.0), Vec3::new(0.112, 0.115, 0.115), g_white);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.235, 0.0), Vec3::new(0.028, 0.030, 0.105), g_white);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.235, 0.108), Vec3::new(0.022, 0.022, 0.015), g_red);
+        // 面罩、發光雙眼與紅色下巴
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.10, 0.112), Vec3::new(0.078, 0.032, 0.012), g_frame);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.045, 0.114), Vec3::new(0.062, 0.032, 0.014), g_white);
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.015, 0.116), Vec3::new(0.026, 0.018, 0.014), g_red);
+        for side in [-1.0f32, 1.0] {
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.036, 0.105, 0.122), Vec3::new(0.022, 0.012, 0.008), g_eye);
+            // 金色 V 字天線刃片
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.015, 0.17, 0.125), Vec3::new(side * 0.165, 0.295, 0.105), 0.015, 0.004, 8, g_yellow);
+            // 雙側耳部排氣護片
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.122, 0.095, 0.0), Vec3::new(0.016, 0.048, 0.048), g_frame);
+        }
+        Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.172, 0.128), Vec3::new(0.022, 0.022, 0.014), g_red);
+
+        // 4. 多層立體鋼彈肩甲、手臂裝甲與機械手（left: 5,6,7 | right: 8,9,10）
+        for (upper, lower, hand, side) in [(5usize, 6usize, 7usize, -1.0f32), (8, 9, 10, 1.0)] {
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(side * 0.015, 0.02, 0.0), Vec3::new(0.088, 0.068, 0.082), g_white);
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(side * 0.03, 0.075, 0.0), Vec3::new(0.065, 0.020, 0.068), g_blue);
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(side * 0.092, 0.015, 0.0), Vec3::new(0.016, 0.042, 0.055), g_red);
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(0.0, -0.13, 0.0), Vec3::new(0.046, 0.11, 0.046), g_white);
+
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::ZERO, Vec3::new(0.040, 0.040, 0.040), 10, 8, g_frame);
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::new(0.0, -0.115, 0.0), Vec3::new(0.048, 0.115, 0.050), g_white);
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::new(side * 0.048, -0.11, 0.0), Vec3::new(0.014, 0.085, 0.042), g_blue);
+
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, hand, Vec3::new(0.0, -0.045, 0.0), Vec3::new(0.038, 0.048, 0.032), g_frame);
+        }
+
+        // 5. 雙腿裝甲（left: 11,12 | right: 13,14）
+        for (thigh, shin) in [(11usize, 12usize), (13, 14)] {
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, thigh, Vec3::new(0.0, -0.19, 0.0), Vec3::new(0.064, 0.185, 0.064), g_white);
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, shin, Vec3::ZERO, Vec3::new(0.055, 0.050, 0.058), g_blue);
+            Self::append_armor_box(&mut verts, &mut indices, &rest_world_mats, shin, Vec3::new(0.0, -0.20, 0.0), Vec3::new(0.058, 0.195, 0.060), g_white);
+        }
+
+        Self::finalize_builtin_gpu_model(
+            "高精細 3D 蒼穹鋼彈機甲",
+            device,
+            mat_layout,
+            white_view,
+            sampler,
+            nodes,
+            topo_order,
+            rest_world_mats,
+            rest_world_rots,
+            skin_joints,
+            inverse_bind_matrices,
+            &verts,
+            &indices,
+        )
+    }
+
     /// 建構內建 15 骨骼經典 3D 方塊機甲人偶（支援完整手臂、肩膀、胸腹與頭部追蹤）
     fn build_builtin_mecha_model(
         device: &wgpu::Device,
@@ -1922,7 +2099,7 @@ mod tests {
             shoulder_width_px: 120.0,
         };
         let rgba = renderer
-            .render_rgba(&pose, Some("✌️ 剪刀手"), 0.5)
+            .render_rgba(&pose, Some("✌️ 剪刀手"), false, 0.5)
             .expect("render_rgba returned None");
         assert_eq!(rgba.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
         let non_transparent_pixels = rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
@@ -1931,5 +2108,11 @@ mod tests {
             "3D 角色渲染應產生可見像素，實際={}",
             non_transparent_pixels
         );
+
+        renderer.load_builtin_model(Builtin3DModelKind::GundamStyle);
+        let gundam_headless = renderer
+            .render_rgba(&pose, Some("👍 按讚"), true, 0.8)
+            .expect("gundam headless render failed");
+        assert!(gundam_headless.chunks_exact(4).filter(|p| p[3] > 0).count() > 300);
     }
 }
