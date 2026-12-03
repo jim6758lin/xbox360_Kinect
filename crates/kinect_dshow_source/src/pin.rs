@@ -1,6 +1,9 @@
 //! DirectShow 輸出擷取 Pin（`IPin` + `IAMStreamConfig` + `IKsPropertySet`）與枚舉器實作
 
-use crate::{PIN_CATEGORY_CAPTURE_GUID, dec_object_count, dshow_log, inc_object_count, to_wide_null};
+use crate::{
+    MEDIASUBTYPE_RGB32_GUID, PIN_CATEGORY_CAPTURE_GUID, dec_object_count, dshow_log,
+    inc_object_count, to_wide_null,
+};
 use kinect_vcam_ipc::{RGBA_FRAME_BYTES, VCAM_HEIGHT, VCAM_WIDTH};
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -15,9 +18,7 @@ use windows::Win32::Media::DirectShow::{
 use windows::Win32::Media::KernelStreaming::{
     IKsPropertySet, IKsPropertySet_Impl, KSDATAFORMAT_TYPE_VIDEO,
 };
-use windows::Win32::Media::MediaFoundation::{
-    AM_MEDIA_TYPE, FORMAT_VideoInfo, MFVideoFormat_RGB32, VIDEOINFOHEADER,
-};
+use windows::Win32::Media::MediaFoundation::{AM_MEDIA_TYPE, FORMAT_VideoInfo, VIDEOINFOHEADER};
 use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
 use windows::core::{GUID, HRESULT, Interface, PWSTR, implement};
 
@@ -57,7 +58,7 @@ unsafe fn alloc_rgb32_media_type() -> *mut AM_MEDIA_TYPE {
 
         std::ptr::write_bytes(mt, 0, 1);
         (*mt).majortype = KSDATAFORMAT_TYPE_VIDEO;
-        (*mt).subtype = MFVideoFormat_RGB32;
+        (*mt).subtype = MEDIASUBTYPE_RGB32_GUID;
         (*mt).bFixedSizeSamples = TRUE;
         (*mt).bTemporalCompression = FALSE;
         (*mt).lSampleSize = RGBA_FRAME_BYTES as u32;
@@ -88,7 +89,7 @@ unsafe fn copy_media_type(dst: &mut AM_MEDIA_TYPE, src: &AM_MEDIA_TYPE) {
 
 /// 檢查媒體格式是否為本 Pin 支援的 640×480 RGB32
 fn is_supported_media_type(pmt: &AM_MEDIA_TYPE) -> bool {
-    if pmt.majortype != KSDATAFORMAT_TYPE_VIDEO || pmt.subtype != MFVideoFormat_RGB32 {
+    if pmt.majortype != KSDATAFORMAT_TYPE_VIDEO || pmt.subtype != MEDIASUBTYPE_RGB32_GUID {
         return false;
     }
     if pmt.formattype == FORMAT_VideoInfo

@@ -35,8 +35,10 @@ const CLSID_VIDEO_INPUT_DEVICE_CATEGORY: GUID =
 /// DirectShow 標準擷取 Pin 類別：`PIN_CATEGORY_CAPTURE`
 pub(crate) const PIN_CATEGORY_CAPTURE_GUID: GUID =
     GUID::from_u128(0xfb6c_4281_0353_11d1_905f_0000c0cc16ba);
+/// DirectShow 標準 `MEDIASUBTYPE_RGB32`：`{E436EB7E-524F-11CE-9F53-0020AF0BA770}`
+pub(crate) const MEDIASUBTYPE_RGB32_GUID: GUID =
+    GUID::from_u128(0xe436_eb7e_524f_11ce_9f53_0020af0ba770);
 use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_TYPE_VIDEO;
-use windows::Win32::Media::MediaFoundation::MFVideoFormat_RGB32;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
     IClassFactory, IClassFactory_Impl,
@@ -234,7 +236,7 @@ unsafe fn register_dshow_category() -> windows::core::Result<()> {
 
     let pin_types = [REGPINTYPES {
         clsMajorType: &KSDATAFORMAT_TYPE_VIDEO,
-        clsMinorType: &MFVideoFormat_RGB32,
+        clsMinorType: &MEDIASUBTYPE_RGB32_GUID,
     }];
     let pins = [REGFILTERPINS2 {
         dwFlags: REG_PINFLAG_B_OUTPUT.0 as u32,
