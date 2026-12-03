@@ -59,6 +59,8 @@ pub enum GestureAction {
     PlaqueHaoBangBang,
     FlameAura,
     BasketballShot,
+    BoxingGloves,
+    Kamehameha,
     VolumeUp,
     VolumeDown,
     VolumeMute,
@@ -81,6 +83,8 @@ impl GestureAction {
             (GestureAction::PlaqueHaoBangBang, "特效：掉落「好棒棒~」扁額"),
             (GestureAction::FlameAura, "特效：熊熊火焰鬥氣 (6秒)"),
             (GestureAction::BasketballShot, "特效：投籃空心入網"),
+            (GestureAction::BoxingGloves, "特效：戴上紅色拳擊手套 (5秒)"),
+            (GestureAction::Kamehameha, "特效：波動氣功擊碎鏡頭 (6秒)"),
             (GestureAction::VolumeUp, "系統：音量調大"),
             (GestureAction::VolumeDown, "系統：音量調小"),
             (GestureAction::VolumeMute, "系統：靜音切換"),
@@ -100,7 +104,7 @@ impl GestureAction {
     }
 }
 
-/// 指定九宮格觸發規則要偵測的手部
+/// 指定九宮格觸發規則主要條件（手部 A）要偵測的手部
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GridHandTarget {
     #[default]
@@ -111,32 +115,78 @@ pub enum GridHandTarget {
 }
 
 impl GridHandTarget {
-    /// 回傳所有手部選項與中文標籤
+    /// 回傳所有手部(A)選項與中文標籤
     pub fn all_with_labels() -> &'static [(GridHandTarget, &'static str)] {
         &[
-            (GridHandTarget::RightHand, "右手"),
-            (GridHandTarget::LeftHand, "左手"),
-            (GridHandTarget::EitherHand, "左手或右手"),
-            (GridHandTarget::BothHands, "左手和右手"),
+            (GridHandTarget::RightHand, "出現右手"),
+            (GridHandTarget::LeftHand, "出現左手"),
+            (GridHandTarget::EitherHand, "出現左手或右手"),
+            (GridHandTarget::BothHands, "出現左手和右手"),
         ]
     }
 
-    /// 取得手部中文名稱
+    /// 取得手部(A)中文名稱
     pub fn label(&self) -> &'static str {
         match self {
-            GridHandTarget::RightHand => "右手",
-            GridHandTarget::LeftHand => "左手",
-            GridHandTarget::EitherHand => "左手或右手",
-            GridHandTarget::BothHands => "左手和右手",
+            GridHandTarget::RightHand => "出現右手",
+            GridHandTarget::LeftHand => "出現左手",
+            GridHandTarget::EitherHand => "出現左手或右手",
+            GridHandTarget::BothHands => "出現左手和右手",
         }
     }
 }
 
-/// 九宮格位置觸發規則（指定格子號碼＋左／右手＋對應特效，停留 2 秒觸發）
+/// 指定九宮格觸發規則「且」之後的第二條件（手部 B）要偵測的手部狀態
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GridSecondaryHandTarget {
+    #[default]
+    RightHand,
+    LeftHand,
+    EitherHand,
+    NoLeftHand,
+    NoRightHand,
+}
+
+impl GridSecondaryHandTarget {
+    /// 回傳所有手部(B)選項與中文標籤
+    pub fn all_with_labels() -> &'static [(GridSecondaryHandTarget, &'static str)] {
+        &[
+            (GridSecondaryHandTarget::RightHand, "出現右手"),
+            (GridSecondaryHandTarget::LeftHand, "出現左手"),
+            (GridSecondaryHandTarget::EitherHand, "出現左手或右手"),
+            (GridSecondaryHandTarget::NoLeftHand, "不出現左手"),
+            (GridSecondaryHandTarget::NoRightHand, "不出現右手"),
+        ]
+    }
+
+    /// 取得手部(B)中文名稱
+    pub fn label(&self) -> &'static str {
+        match self {
+            GridSecondaryHandTarget::RightHand => "出現右手",
+            GridSecondaryHandTarget::LeftHand => "出現左手",
+            GridSecondaryHandTarget::EitherHand => "出現左手或右手",
+            GridSecondaryHandTarget::NoLeftHand => "不出現左手",
+            GridSecondaryHandTarget::NoRightHand => "不出現右手",
+        }
+    }
+}
+
+/// 預設格子(B)號碼（供舊設定檔反序列化向下相容）
+fn default_grid_cell_b() -> u8 {
+    9
+}
+
+/// 九宮格位置觸發規則（指定格子 A＋手部 A，可選「即觸發」或「且」格子 B＋手部 B，停留 2 秒觸發）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridZoneRule {
     pub cell: u8,
     pub hand: GridHandTarget,
+    #[serde(default)]
+    pub use_and: bool,
+    #[serde(default = "default_grid_cell_b")]
+    pub cell_b: u8,
+    #[serde(default)]
+    pub hand_b: GridSecondaryHandTarget,
     pub action: GestureAction,
 }
 
@@ -739,7 +789,8 @@ impl GestureRecognizer {
             if rule.action == GestureAction::None {
                 continue;
             }
-            let matched = match rule.hand {
+            // 先檢查主要條件（格子 A + 手部 A）
+            let matched_a = match rule.hand {
                 GridHandTarget::RightHand => right_cell == Some(rule.cell),
                 GridHandTarget::LeftHand => left_cell == Some(rule.cell),
                 GridHandTarget::EitherHand => {
@@ -748,6 +799,21 @@ impl GestureRecognizer {
                 GridHandTarget::BothHands => {
                     left_cell == Some(rule.cell) && right_cell == Some(rule.cell)
                 }
+            };
+            // 若選擇「且」，則需同時符合第二條件（格子 B + 手部 B）
+            let matched = if rule.use_and {
+                let matched_b = match rule.hand_b {
+                    GridSecondaryHandTarget::RightHand => right_cell == Some(rule.cell_b),
+                    GridSecondaryHandTarget::LeftHand => left_cell == Some(rule.cell_b),
+                    GridSecondaryHandTarget::EitherHand => {
+                        left_cell == Some(rule.cell_b) || right_cell == Some(rule.cell_b)
+                    }
+                    GridSecondaryHandTarget::NoLeftHand => left_cell != Some(rule.cell_b),
+                    GridSecondaryHandTarget::NoRightHand => right_cell != Some(rule.cell_b),
+                };
+                matched_a && matched_b
+            } else {
+                matched_a
             };
             if check_hold_with_grace(
                 matched,
@@ -758,10 +824,18 @@ impl GestureRecognizer {
                 Duration::from_millis(2000),
                 Duration::from_millis(3000),
             ) {
-                fired.push((
-                    format!("九宮格{}({})", rule.cell, rule.hand.label()),
-                    rule.action,
-                ));
+                let desc = if rule.use_and {
+                    format!(
+                        "九宮格{}({}) 且 九宮格{}({})",
+                        rule.cell,
+                        rule.hand.label(),
+                        rule.cell_b,
+                        rule.hand_b.label()
+                    )
+                } else {
+                    format!("九宮格{}({})", rule.cell, rule.hand.label())
+                };
+                fired.push((desc, rule.action));
             }
         }
 
@@ -831,12 +905,11 @@ struct FlameAuraEffect {
     lifetime: f32,
 }
 
-/// 雙手頭頂持球投籃 → 右上角空心入網互動特效狀態
+/// 雙手掌間持球 2 秒後投籃 → 右上角空心入網互動特效狀態
 enum BasketballPhase {
     Holding {
         pos: (f32, f32),
-        min_span: f32,
-        lost_time: f32,
+        age: f32,
     },
     FlyingOut {
         pos: (f32, f32),
@@ -855,6 +928,31 @@ enum BasketballPhase {
     },
 }
 
+/// 雙手紅色拳擊手套特效（持續 5 秒，跟隨雙手各自位置移動）
+struct BoxingGlovesEffect {
+    age: f32,
+    lifetime: f32,
+    left_pos: Option<(f32, f32)>,
+    right_pos: Option<(f32, f32)>,
+}
+
+/// 波動氣功蓄力 → 發射 → 擊碎攝影機鏡頭玻璃特效狀態
+enum KamehamehaPhase {
+    Charging {
+        pos: (f32, f32),
+        age: f32,
+    },
+    Launching {
+        pos: (f32, f32),
+        age: f32,
+    },
+    Shattered {
+        impact: (f32, f32),
+        age: f32,
+        seed: u64,
+    },
+}
+
 /// 640x480 畫面疊加粒子與手勢特效系統（所有通話參與者都能看到）
 pub struct ParticleSystem {
     particles: Vec<Particle>,
@@ -864,6 +962,8 @@ pub struct ParticleSystem {
     flame_aura: Option<FlameAuraEffect>,
     basketball: Option<BasketballPhase>,
     basketball_cooldown_until: Instant,
+    boxing_gloves: Option<BoxingGlovesEffect>,
+    kamehameha: Option<KamehamehaPhase>,
     plaque_sprite: Option<Vec<u8>>,
     plaque_w: usize,
     plaque_h: usize,
@@ -883,6 +983,8 @@ impl ParticleSystem {
             flame_aura: None,
             basketball: None,
             basketball_cooldown_until: Instant::now() - Duration::from_secs(5),
+            boxing_gloves: None,
+            kamehameha: None,
             plaque_sprite: sprite,
             plaque_w: pw,
             plaque_h: ph,
@@ -943,15 +1045,29 @@ impl ParticleSystem {
         self.flame_aura.is_some()
     }
 
-    /// 手動試放「投籃飛出 → 2 秒後右上角籃球架空心入網」特效
+    /// 觸發「投籃空心入網」特效：先出現於雙手掌之間停留 2 秒後投出，再於右上角籃球架空心入網
     pub fn trigger_basketball_shot(&mut self) {
-        let speed = 680.0_f32;
-        self.basketball = Some(BasketballPhase::FlyingOut {
-            pos: (320.0, 175.0),
-            vx: speed * 0.7071,
-            vy: -speed * 0.7071,
+        self.basketball = Some(BasketballPhase::Holding {
+            pos: (320.0, 240.0),
             age: 0.0,
-            spin: 0.0,
+        });
+    }
+
+    /// 觸發「戴上紅色拳擊手套」特效（雙手套上拳擊手套並跟隨移動，持續 5 秒）
+    pub fn trigger_boxing_gloves(&mut self) {
+        self.boxing_gloves = Some(BoxingGlovesEffect {
+            age: 0.0,
+            lifetime: 5.0,
+            left_pos: None,
+            right_pos: None,
+        });
+    }
+
+    /// 觸發「波動氣功擊碎鏡頭」特效（雙手之間蓄力放大 3 秒 → 向前發射 → 鏡頭玻璃碎裂 3 秒）
+    pub fn trigger_kamehameha(&mut self) {
+        self.kamehameha = Some(KamehamehaPhase::Charging {
+            pos: (320.0, 250.0),
+            age: 0.0,
         });
     }
 
@@ -1082,11 +1198,17 @@ impl ParticleSystem {
             }
         }
 
-        // 5. 更新並繪製「頭上持球投籃 → 2秒後右上角籃球架空心入網」互動特效
+        // 5. 更新並繪製「雙手掌間停留 2 秒後投籃 → 右上角籃球架空心入網」互動特效
         self.update_and_render_basketball(rgba, overlay, dt, now);
+
+        // 6. 更新並繪製「雙手紅色拳擊手套」（持續 5 秒，跟隨雙手各自位置移動）
+        self.update_and_render_boxing_gloves(rgba, overlay, dt);
+
+        // 7. 更新並繪製「波動氣功蓄力 3 秒 → 發射 → 擊碎鏡頭 3 秒」特效
+        self.update_and_render_kamehameha(rgba, overlay, dt);
     }
 
-    /// 處理投籃飛出（45°飛出）與 2 秒後右上角籃球架空心入網（僅於使用者綁定或手動觸發時執行）
+    /// 處理雙手掌間持球 2 秒後投出（45°飛出）與 2 秒後右上角籃球架空心入網
     fn update_and_render_basketball(
         &mut self,
         rgba: &mut [u8],
@@ -1099,48 +1221,38 @@ impl ParticleSystem {
 
         if let Some(state) = self.basketball.as_mut() {
             match state {
-                BasketballPhase::Holding {
-                    pos,
-                    min_span,
-                    lost_time,
-                } => {
-                    if let (Some(lh), Some(rh)) = (overlay.left_hand_px, overlay.right_hand_px) {
-                        let mid = ((lh.0 + rh.0) * 0.5, (lh.1 + rh.1) * 0.5 - 12.0);
-                        pos.0 = pos.0 * 0.4 + mid.0 * 0.6;
-                        pos.1 = pos.1 * 0.4 + mid.1 * 0.6;
-                        if overlay.hand_span_m < *min_span {
-                            *min_span = overlay.hand_span_m;
-                        }
-                        // 雙手分開超過門檻即視為把球投出，朝右手分開方向以向上 45° 飛出畫面
-                        if overlay.hand_span_m > 0.36
-                            || overlay.hand_span_m - *min_span > 0.14
-                        {
-                            let dir_x = if rh.0 >= pos.0 { 1.0 } else { -1.0 };
-                            let speed = 680.0_f32;
-                            next_state = Some(BasketballPhase::FlyingOut {
-                                pos: *pos,
-                                vx: dir_x * speed * 0.7071,
-                                vy: -speed * 0.7071,
-                                age: 0.0,
-                                spin: 0.0,
-                            });
-                        } else if overlay.hands_above_head {
-                            *lost_time = 0.0;
+                BasketballPhase::Holding { pos, age } => {
+                    *age += dt;
+                    let left = overlay.left_palm_px.or(overlay.left_hand_px);
+                    let right = overlay.right_palm_px.or(overlay.right_hand_px);
+                    let target = match (left, right) {
+                        (Some(lh), Some(rh)) => Some(((lh.0 + rh.0) * 0.5, (lh.1 + rh.1) * 0.5)),
+                        (Some(lh), None) => Some(lh),
+                        (None, Some(rh)) => Some(rh),
+                        (None, None) => None,
+                    };
+                    if let Some(mid) = target {
+                        // 若為第一幀（剛觸發），直接定位到兩手掌中間，避免從畫面中央飛入
+                        if *age <= dt * 1.5 {
+                            *pos = mid;
                         } else {
-                            *lost_time += dt;
-                            if *lost_time > 0.45 {
-                                clear_state = true;
-                            }
-                        }
-                    } else {
-                        *lost_time += dt;
-                        if *lost_time > 0.45 {
-                            clear_state = true;
+                            pos.0 = pos.0 * 0.4 + mid.0 * 0.6;
+                            pos.1 = pos.1 * 0.4 + mid.1 * 0.6;
                         }
                     }
 
-                    if next_state.is_none() && !clear_state {
-                        draw_basketball(rgba, pos.0, pos.1, 56.0, 0.2, 1.0);
+                    // 停在兩手掌之間達 2 秒後往右上角籃框方向投出
+                    if *age >= 2.0 {
+                        let speed = 680.0_f32;
+                        next_state = Some(BasketballPhase::FlyingOut {
+                            pos: *pos,
+                            vx: speed * 0.7071,
+                            vy: -speed * 0.7071,
+                            age: 0.0,
+                            spin: 0.0,
+                        });
+                    } else {
+                        draw_basketball(rgba, pos.0, pos.1, 52.0, *age * 2.0, 1.0);
                     }
                 }
                 BasketballPhase::FlyingOut {
@@ -1231,6 +1343,124 @@ impl ParticleSystem {
         } else if clear_state {
             self.basketball = None;
             self.basketball_cooldown_until = now + Duration::from_secs(2);
+        }
+    }
+
+    /// 更新並繪製雙手紅色拳擊手套（跟隨雙手各自位置移動，持續 5 秒）
+    fn update_and_render_boxing_gloves(
+        &mut self,
+        rgba: &mut [u8],
+        overlay: SkeletonOverlayInput,
+        dt: f32,
+    ) {
+        let Some(gloves) = self.boxing_gloves.as_mut() else {
+            return;
+        };
+        gloves.age += dt;
+        if gloves.age >= gloves.lifetime {
+            self.boxing_gloves = None;
+            return;
+        }
+
+        // 平滑追蹤左手與右手位置（優先使用掌心投影座標，其次手腕/關節座標）
+        if let Some(lp) = overlay.left_palm_px.or(overlay.left_hand_px) {
+            gloves.left_pos = Some(match gloves.left_pos {
+                Some(prev) => (prev.0 * 0.3 + lp.0 * 0.7, prev.1 * 0.3 + lp.1 * 0.7),
+                None => lp,
+            });
+        }
+        if let Some(rp) = overlay.right_palm_px.or(overlay.right_hand_px) {
+            gloves.right_pos = Some(match gloves.right_pos {
+                Some(prev) => (prev.0 * 0.3 + rp.0 * 0.7, prev.1 * 0.3 + rp.1 * 0.7),
+                None => rp,
+            });
+        }
+
+        let fade_in = (gloves.age / 0.2).clamp(0.0, 1.0);
+        let fade_out = ((gloves.lifetime - gloves.age) / 0.4).clamp(0.0, 1.0);
+        let alpha = fade_in.min(fade_out);
+
+        if let Some((lx, ly)) = gloves.left_pos {
+            draw_boxing_glove(rgba, lx, ly, true, alpha);
+        }
+        if let Some((rx, ry)) = gloves.right_pos {
+            draw_boxing_glove(rgba, rx, ry, false, alpha);
+        }
+    }
+
+    /// 更新並繪製「波動氣功蓄力 3 秒 → 向前發射 → 擊碎攝影鏡頭玻璃 3 秒」特效
+    fn update_and_render_kamehameha(
+        &mut self,
+        rgba: &mut [u8],
+        overlay: SkeletonOverlayInput,
+        dt: f32,
+    ) {
+        let mut next_state: Option<KamehamehaPhase> = None;
+        let mut clear_state = false;
+        let seed_base = self.rng_seed;
+
+        if let Some(phase) = self.kamehameha.as_mut() {
+            match phase {
+                KamehamehaPhase::Charging { pos, age } => {
+                    *age += dt;
+                    let left = overlay.left_palm_px.or(overlay.left_hand_px);
+                    let right = overlay.right_palm_px.or(overlay.right_hand_px);
+                    let target = match (left, right) {
+                        (Some(lh), Some(rh)) => Some(((lh.0 + rh.0) * 0.5, (lh.1 + rh.1) * 0.5)),
+                        (Some(lh), None) => Some(lh),
+                        (None, Some(rh)) => Some(rh),
+                        (None, None) => None,
+                    };
+                    if let Some(mid) = target {
+                        if *age <= dt * 1.5 {
+                            *pos = mid;
+                        } else {
+                            pos.0 = pos.0 * 0.35 + mid.0 * 0.65;
+                            pos.1 = pos.1 * 0.35 + mid.1 * 0.65;
+                        }
+                    }
+
+                    render_kamehameha_charging(rgba, *pos, *age, 3.0);
+
+                    // 由小至大蓄力達 3 秒後向前發射
+                    if *age >= 3.0 {
+                        next_state = Some(KamehamehaPhase::Launching {
+                            pos: *pos,
+                            age: 0.0,
+                        });
+                    }
+                }
+                KamehamehaPhase::Launching { pos, age } => {
+                    *age += dt;
+                    let t = (*age / 0.32).clamp(0.0, 1.0);
+                    // 氣功球迅速朝鏡頭中央放大衝刺
+                    let cur_x = pos.0 + (320.0 - pos.0) * t;
+                    let cur_y = pos.1 + (240.0 - pos.1) * t;
+                    let radius = 78.0 + t * 230.0;
+                    render_kamehameha_launching(rgba, (cur_x, cur_y), radius, t);
+
+                    if *age >= 0.32 {
+                        next_state = Some(KamehamehaPhase::Shattered {
+                            impact: (cur_x, cur_y),
+                            age: 0.0,
+                            seed: seed_base ^ 0xA5A5_5A5A_1234_5678,
+                        });
+                    }
+                }
+                KamehamehaPhase::Shattered { impact, age, seed } => {
+                    *age += dt;
+                    render_shattered_glass(rgba, *impact, *age, 3.0, *seed);
+                    if *age >= 3.0 {
+                        clear_state = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(ns) = next_state {
+            self.kamehameha = Some(ns);
+        } else if clear_state {
+            self.kamehameha = None;
         }
     }
 }
@@ -2025,6 +2255,311 @@ fn draw_basketball_hoop_front(
     );
 }
 
+/// 繪製單手紅色拳擊手套（含拇指墊、立體高光與白色護腕）
+fn draw_boxing_glove(rgba: &mut [u8], cx: f32, cy: f32, is_left: bool, alpha: f32) {
+    if alpha <= 0.01 {
+        return;
+    }
+    let rx = 34.0_f32;
+    let ry = 38.0_f32;
+    let thumb_sign = if is_left { 1.0 } else { -1.0 };
+
+    // 1. 畫拳套主體與拇指（逐像素橢圓混合）
+    let min_x = (cx - rx - 14.0).floor().max(0.0) as i32;
+    let max_x = (cx + rx + 14.0).ceil().min((VCAM_WIDTH - 1) as f32) as i32;
+    let min_y = (cy - ry - 6.0).floor().max(0.0) as i32;
+    let max_y = (cy + ry + 26.0).ceil().min((VCAM_HEIGHT - 1) as f32) as i32;
+
+    let thumb_cx = cx + thumb_sign * 27.0;
+    let thumb_cy = cy + 6.0;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let x = px as f32;
+            let y = py as f32;
+
+            // 主拳頭橢圓距離
+            let nx = (x - cx) / rx;
+            let ny = (y - (cy - 4.0)) / ry;
+            let d_main = (nx * nx + ny * ny).sqrt();
+
+            // 拇指橢圓距離
+            let tx = (x - thumb_cx) / 14.0;
+            let ty = (y - thumb_cy) / 18.0;
+            let d_thumb = (tx * tx + ty * ty).sqrt();
+
+            // 白色護腕區域（下方矩形帶圓角感）
+            let in_cuff = (x - cx).abs() <= 23.0 && y >= cy + 24.0 && y <= cy + 46.0;
+            let in_cuff_border = (x - cx).abs() <= 24.5 && y >= cy + 23.0 && y <= cy + 47.5;
+
+            let (r, g, b, local_a) = if d_main <= 1.0 || d_thumb <= 1.0 {
+                let d_min = d_main.min(d_thumb);
+                if d_min > 0.90 {
+                    // 深紅黑外框
+                    (85.0, 10.0, 14.0, 0.95)
+                } else {
+                    // 立體高光（偏左上方）
+                    let hl = ((-nx * 0.55 - ny * 0.65 + 0.35).clamp(0.0, 1.0)).powf(2.0);
+                    let rr = (212.0 + hl * 43.0).min(255.0);
+                    let gg = (24.0 + hl * 125.0).min(255.0);
+                    let bb = (32.0 + hl * 125.0).min(255.0);
+                    (rr, gg, bb, 0.94)
+                }
+            } else if in_cuff {
+                if y <= cy + 28.0 {
+                    // 護腕上方金色飾條
+                    (245.0, 185.0, 45.0, 0.95)
+                } else {
+                    (238.0, 242.0, 248.0, 0.95)
+                }
+            } else if in_cuff_border {
+                (70.0, 75.0, 88.0, 0.92)
+            } else {
+                continue;
+            };
+
+            let a = (local_a * alpha).clamp(0.0, 1.0);
+            let idx = (py as usize * VCAM_WIDTH + px as usize) * 4;
+            rgba[idx] = (rgba[idx] as f32 * (1.0 - a) + r * a) as u8;
+            rgba[idx + 1] = (rgba[idx + 1] as f32 * (1.0 - a) + g * a) as u8;
+            rgba[idx + 2] = (rgba[idx + 2] as f32 * (1.0 - a) + b * a) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+}
+
+/// 繪製「波動氣功」於雙手之間由小至大蓄力（0 → 3 秒）
+fn render_kamehameha_charging(rgba: &mut [u8], pos: (f32, f32), age: f32, duration: f32) {
+    let progress = (age / duration).clamp(0.0, 1.0);
+    // 氣功球半徑從 12px 隨時間放大至 80px，加上高頻脈動
+    let pulse = 1.0 + 0.08 * (age * 22.0).sin();
+    let radius = (12.0 + progress.powf(1.25) * 68.0) * pulse;
+    let outer_r = radius * 1.85;
+
+    let min_x = (pos.0 - outer_r).floor().max(0.0) as i32;
+    let max_x = (pos.0 + outer_r).ceil().min((VCAM_WIDTH - 1) as f32) as i32;
+    let min_y = (pos.1 - outer_r).floor().max(0.0) as i32;
+    let max_y = (pos.1 + outer_r).ceil().min((VCAM_HEIGHT - 1) as f32) as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = px as f32 - pos.0;
+            let dy = py as f32 - pos.1;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > outer_r {
+                continue;
+            }
+            let nr = dist / radius;
+            let idx = (py as usize * VCAM_WIDTH + px as usize) * 4;
+
+            if nr < 0.48 {
+                // 極亮白藍核心
+                let w = 1.0 - (nr / 0.48) * 0.25;
+                rgba[idx] = (rgba[idx] as f32 + 230.0 * w).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + 248.0 * w).min(255.0) as u8;
+                rgba[idx + 2] = 255;
+            } else if nr < 1.0 {
+                // 高能量電漿青藍色球體
+                let t = (nr - 0.48) / 0.52;
+                let glow = (1.0 - t * 0.45) * (0.7 + 0.3 * progress);
+                rgba[idx] = (rgba[idx] as f32 + 65.0 * glow).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + 210.0 * glow).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 + 255.0 * glow).min(255.0) as u8;
+            } else {
+                // 外圍散射藍光暈
+                let t = (dist - radius) / (outer_r - radius);
+                let halo = (1.0 - t).powf(2.0) * (0.55 + 0.45 * progress);
+                rgba[idx] = (rgba[idx] as f32 + 25.0 * halo).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + 150.0 * halo).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 + 255.0 * halo).min(255.0) as u8;
+            }
+        }
+    }
+
+    // 繪製圍繞氣功球的旋轉電弧光線
+    let arc_count = 6;
+    for i in 0..arc_count {
+        let base_ang = age * 7.5 + (i as f32) * (std::f32::consts::TAU / arc_count as f32);
+        let r0 = radius * 0.65;
+        let r1 = radius * (1.25 + 0.3 * progress);
+        let mid_ang = base_ang + 0.45;
+        let x0 = pos.0 + base_ang.cos() * r0;
+        let y0 = pos.1 + base_ang.sin() * r0;
+        let xm = pos.0 + mid_ang.cos() * ((r0 + r1) * 0.55);
+        let ym = pos.1 + mid_ang.sin() * ((r0 + r1) * 0.55);
+        let x1 = pos.0 + (base_ang + 0.9).cos() * r1;
+        let y1 = pos.1 + (base_ang + 0.9).sin() * r1;
+        draw_glow_segment(rgba, x0, y0, xm, ym, 1.8, [180, 240, 255], 0.78);
+        draw_glow_segment(rgba, xm, ym, x1, y1, 1.4, [90, 200, 255], 0.68);
+    }
+}
+
+/// 繪製氣功朝攝影機鏡頭高速衝刺放大特效
+fn render_kamehameha_launching(rgba: &mut [u8], pos: (f32, f32), radius: f32, t: f32) {
+    let outer_r = radius * 1.45;
+    let min_x = (pos.0 - outer_r).floor().max(0.0) as i32;
+    let max_x = (pos.0 + outer_r).ceil().min((VCAM_WIDTH - 1) as f32) as i32;
+    let min_y = (pos.1 - outer_r).floor().max(0.0) as i32;
+    let max_y = (pos.1 + outer_r).ceil().min((VCAM_HEIGHT - 1) as f32) as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = px as f32 - pos.0;
+            let dy = py as f32 - pos.1;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > outer_r {
+                continue;
+            }
+            let glow = (1.0 - (dist / outer_r)).powf(1.4) * (0.75 + 0.25 * t);
+            let idx = (py as usize * VCAM_WIDTH + px as usize) * 4;
+            rgba[idx] = (rgba[idx] as f32 + 190.0 * glow).min(255.0) as u8;
+            rgba[idx + 1] = (rgba[idx + 1] as f32 + 235.0 * glow).min(255.0) as u8;
+            rgba[idx + 2] = (rgba[idx + 2] as f32 + 255.0 * glow).min(255.0) as u8;
+        }
+    }
+}
+
+/// 繪製全畫面攝影機鏡頭玻璃被氣功擊碎裂紋效果（持續約 3 秒）
+fn render_shattered_glass(
+    rgba: &mut [u8],
+    impact: (f32, f32),
+    age: f32,
+    duration: f32,
+    seed: u64,
+) {
+    let fade_out = if age > duration - 0.55 {
+        ((duration - age) / 0.55).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if fade_out <= 0.01 {
+        return;
+    }
+
+    // 撞擊瞬間短暫白藍閃光（前 0.22 秒）
+    if age < 0.22 {
+        let flash = (1.0 - age / 0.22) * 0.72;
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = (px[0] as f32 * (1.0 - flash) + 230.0 * flash) as u8;
+            px[1] = (px[1] as f32 * (1.0 - flash) + 248.0 * flash) as u8;
+            px[2] = (px[2] as f32 * (1.0 - flash) + 255.0 * flash) as u8;
+        }
+    }
+
+    // 簡易確定性亂數產生放射狀與蜘蛛網狀裂痕
+    let mut s = seed;
+    let mut rand_f = || -> f32 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s & 0xFFFF) as f32) / 65535.0
+    };
+
+    let ray_count = 18;
+    let ring_radii = [34.0_f32, 78.0, 145.0, 235.0, 340.0];
+    let mut ring_pts: Vec<Vec<(f32, f32)>> = vec![Vec::with_capacity(ray_count); ring_radii.len()];
+
+    // 1. 放射狀主裂縫（含折線抖動與分支裂縫）
+    for i in 0..ray_count {
+        let base_ang = (i as f32 / ray_count as f32) * std::f32::consts::TAU
+            + (rand_f() - 0.5) * 0.22;
+        let mut prev = impact;
+        for (r_idx, &r_target) in ring_radii.iter().enumerate() {
+            let ang = base_ang + (rand_f() - 0.5) * 0.16;
+            let r = r_target * (0.88 + rand_f() * 0.24);
+            let next = (impact.0 + ang.cos() * r, impact.1 + ang.sin() * r);
+            ring_pts[r_idx].push(next);
+
+            // 深色裂縫底線 + 亮白反光玻璃邊緣
+            draw_glow_segment(
+                rgba,
+                prev.0 + 1.2,
+                prev.1 + 1.2,
+                next.0 + 1.2,
+                next.1 + 1.2,
+                1.6,
+                [25, 35, 50],
+                0.70 * fade_out,
+            );
+            draw_glow_segment(
+                rgba,
+                prev.0,
+                prev.1,
+                next.0,
+                next.1,
+                1.4,
+                [235, 248, 255],
+                0.88 * fade_out,
+            );
+
+            // 外圍隨機分叉小裂痕
+            if r_idx >= 1 && rand_f() > 0.42 {
+                let branch_ang = ang + if rand_f() > 0.5 { 0.45 } else { -0.45 };
+                let branch_len = 28.0 + rand_f() * 48.0;
+                let bx = next.0 + branch_ang.cos() * branch_len;
+                let by = next.1 + branch_ang.sin() * branch_len;
+                draw_glow_segment(
+                    rgba,
+                    next.0,
+                    next.1,
+                    bx,
+                    by,
+                    1.0,
+                    [225, 242, 255],
+                    0.72 * fade_out,
+                );
+            }
+            prev = next;
+        }
+    }
+
+    // 2. 同心蜘蛛網狀橫向碎裂紋
+    for pts in &ring_pts {
+        for i in 0..pts.len() {
+            if rand_f() > 0.18 {
+                let p0 = pts[i];
+                let p1 = pts[(i + 1) % pts.len()];
+                draw_glow_segment(
+                    rgba,
+                    p0.0 + 1.0,
+                    p0.1 + 1.0,
+                    p1.0 + 1.0,
+                    p1.1 + 1.0,
+                    1.2,
+                    [30, 42, 58],
+                    0.58 * fade_out,
+                );
+                draw_glow_segment(
+                    rgba,
+                    p0.0,
+                    p0.1,
+                    p1.0,
+                    p1.1,
+                    1.1,
+                    [235, 248, 255],
+                    0.78 * fade_out,
+                );
+            }
+        }
+    }
+
+    // 3. 撞擊中心點碎裂白斑
+    for i in 0..10 {
+        let ang = (i as f32 / 10.0) * std::f32::consts::TAU;
+        let len = 10.0 + rand_f() * 14.0;
+        draw_glow_segment(
+            rgba,
+            impact.0,
+            impact.1,
+            impact.0 + ang.cos() * len,
+            impact.1 + ang.sin() * len,
+            2.2,
+            [255, 255, 255],
+            0.92 * fade_out,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2054,6 +2589,8 @@ mod tests {
         ps.trigger_plaque();
         ps.trigger_flame_aura();
         ps.trigger_basketball_shot();
+        ps.trigger_boxing_gloves();
+        ps.trigger_kamehameha();
         let mut frame = vec![20u8; VCAM_WIDTH * VCAM_HEIGHT * 4];
         let mask = vec![255u8; VCAM_WIDTH * VCAM_HEIGHT];
         ps.update_and_render(

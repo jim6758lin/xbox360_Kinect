@@ -18,9 +18,10 @@ use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
 };
 use kinect_tilt::gestures::{
-    CustomPose, GestureAction, GestureRecognizer, GestureSettings, GridHandTarget, GridZoneRule,
-    ParticleKind, ParticleSystem, SkeletonOverlayInput, extract_pose_feature,
-    project_joint_to_color_px, project_palm_to_color_px, trigger_system_key_action,
+    CustomPose, GestureAction, GestureRecognizer, GestureSettings, GridHandTarget,
+    GridSecondaryHandTarget, GridZoneRule, ParticleKind, ParticleSystem, SkeletonOverlayInput,
+    extract_pose_feature, project_joint_to_color_px, project_palm_to_color_px,
+    trigger_system_key_action,
 };
 use kinect_tilt::kinect::{
     COLOR_HEIGHT, COLOR_WIDTH, E_NUI_DEVICE_IN_USE, ELEVATION_MAX, ELEVATION_MIN, KinectRuntime,
@@ -170,6 +171,8 @@ enum WorkerCommand {
     TriggerPlaque,
     TriggerFlameAura,
     TriggerBasketballShot,
+    TriggerBoxingGloves,
+    TriggerKamehameha,
     CaptureCustomPoseFeature,
     CaptureBackground,
     ClearBackground,
@@ -462,6 +465,12 @@ fn update_skeleton_tracking_and_triggers(
             GestureAction::BasketballShot => {
                 particles.trigger_basketball_shot();
             }
+            GestureAction::BoxingGloves => {
+                particles.trigger_boxing_gloves();
+            }
+            GestureAction::Kamehameha => {
+                particles.trigger_kamehameha();
+            }
             GestureAction::VolumeUp
             | GestureAction::VolumeDown
             | GestureAction::VolumeMute
@@ -702,6 +711,12 @@ fn spawn_capture_worker(
                     }
                     WorkerCommand::TriggerBasketballShot => {
                         particles.trigger_basketball_shot();
+                    }
+                    WorkerCommand::TriggerBoxingGloves => {
+                        particles.trigger_boxing_gloves();
+                    }
+                    WorkerCommand::TriggerKamehameha => {
+                        particles.trigger_kamehameha();
                     }
                     WorkerCommand::CaptureCustomPoseFeature => {
                         let feat = match active_capture.as_ref() {
@@ -1280,6 +1295,9 @@ struct KinectTiltApp {
     pose_record_deadline: Option<Instant>,
     new_grid_cell: u8,
     new_grid_hand: GridHandTarget,
+    new_grid_use_and: bool,
+    new_grid_cell_b: u8,
+    new_grid_hand_b: GridSecondaryHandTarget,
     new_grid_action: GestureAction,
     launch_on_startup: bool,
     autostart_status: String,
@@ -1345,6 +1363,9 @@ impl KinectTiltApp {
             pose_record_deadline: None,
             new_grid_cell: 1,
             new_grid_hand: GridHandTarget::RightHand,
+            new_grid_use_and: false,
+            new_grid_cell_b: 9,
+            new_grid_hand_b: GridSecondaryHandTarget::RightHand,
             new_grid_action: GestureAction::Particles(ParticleKind::Heart),
             launch_on_startup,
             autostart_status: String::new(),
@@ -2821,6 +2842,21 @@ impl KinectTiltApp {
                 {
                     let _ = self.cmd_tx.send(WorkerCommand::TriggerBasketballShot);
                 }
+                ui.horizontal(|ui| {
+                    let btn_w = (ui.available_width() - 8.0) * 0.5;
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("🥊 拳擊手套"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::TriggerBoxingGloves);
+                    }
+                    if ui
+                        .add_sized([btn_w, 28.0], egui::Button::new("💥 波動氣功"))
+                        .clicked()
+                    {
+                        let _ = self.cmd_tx.send(WorkerCommand::TriggerKamehameha);
+                    }
+                });
             });
 
         ui.add_space(8.0);
@@ -2974,7 +3010,7 @@ impl KinectTiltApp {
 
         ui.add_space(8.0);
 
-        // --- 區塊 2.5：九宮格手部位置觸發設定（格子號碼＋左/右手＋對應特效） ---
+        // --- 區塊 2.5：九宮格手部位置觸發設定（格子 A＋手部 A，可選「即觸發」或「且」格子 B＋手部 B） ---
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(28, 32, 40))
             .corner_radius(egui::CornerRadius::same(8))
@@ -2983,16 +3019,18 @@ impl KinectTiltApp {
                 ui.add_enabled_ui(skeleton_ready, |ui| {
                     ui.strong(egui::RichText::new("九宮格位置觸發 (停留 2 秒觸發)").size(14.5));
                     ui.label(
-                        egui::RichText::new("先選格子號碼 (1~9)，再選左／右手與對應特效（新增後立即生效）")
-                            .size(11.5)
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                        egui::RichText::new(
+                            "選格子(A)與手部(A)，後方可選「即觸發」或「且」搭配格子(B)＋手部(B)",
+                        )
+                        .size(11.5)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
                     );
                     ui.add_space(4.0);
 
                     ui.horizontal(|ui| {
-                        ui.label("格子：");
+                        ui.label("格子(A)：");
                         egui::ComboBox::from_id_salt("grid_rule_cell")
-                            .width(56.0)
+                            .width(54.0)
                             .selected_text(format!("格 {}", self.new_grid_cell))
                             .show_ui(ui, |ui| {
                                 for c in 1..=9u8 {
@@ -3004,16 +3042,52 @@ impl KinectTiltApp {
                                 }
                             });
 
-                        ui.label("手部：");
+                        ui.label("手部(A)：");
                         egui::ComboBox::from_id_salt("grid_rule_hand")
-                            .width(86.0)
+                            .width(108.0)
                             .selected_text(self.new_grid_hand.label())
                             .show_ui(ui, |ui| {
                                 for &(h, lbl) in GridHandTarget::all_with_labels() {
                                     ui.selectable_value(&mut self.new_grid_hand, h, lbl);
                                 }
                             });
+
+                        egui::ComboBox::from_id_salt("grid_rule_use_and")
+                            .width(68.0)
+                            .selected_text(if self.new_grid_use_and { "且" } else { "即觸發" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.new_grid_use_and, false, "即觸發");
+                                ui.selectable_value(&mut self.new_grid_use_and, true, "且");
+                            });
                     });
+
+                    if self.new_grid_use_and {
+                        ui.horizontal(|ui| {
+                            ui.label("格子(B)：");
+                            egui::ComboBox::from_id_salt("grid_rule_cell_b")
+                                .width(54.0)
+                                .selected_text(format!("格 {}", self.new_grid_cell_b))
+                                .show_ui(ui, |ui| {
+                                    for c in 1..=9u8 {
+                                        ui.selectable_value(
+                                            &mut self.new_grid_cell_b,
+                                            c,
+                                            format!("格 {}", c),
+                                        );
+                                    }
+                                });
+
+                            ui.label("手部(B)：");
+                            egui::ComboBox::from_id_salt("grid_rule_hand_b")
+                                .width(108.0)
+                                .selected_text(self.new_grid_hand_b.label())
+                                .show_ui(ui, |ui| {
+                                    for &(h, lbl) in GridSecondaryHandTarget::all_with_labels() {
+                                        ui.selectable_value(&mut self.new_grid_hand_b, h, lbl);
+                                    }
+                                });
+                        });
+                    }
 
                     gestures_changed |= gesture_action_row(
                         ui,
@@ -3029,19 +3103,31 @@ impl KinectTiltApp {
                         )
                         .clicked()
                     {
-                        self.config.gestures.grid_rules.push(GridZoneRule {
+                        let rule = GridZoneRule {
                             cell: self.new_grid_cell,
                             hand: self.new_grid_hand,
+                            use_and: self.new_grid_use_and,
+                            cell_b: self.new_grid_cell_b,
+                            hand_b: self.new_grid_hand_b,
                             action: self.new_grid_action,
-                        });
+                        };
+                        let rule_desc = if rule.use_and {
+                            format!(
+                                "格{}({}) 且 格{}({})",
+                                rule.cell,
+                                rule.hand.label(),
+                                rule.cell_b,
+                                rule.hand_b.label()
+                            )
+                        } else {
+                            format!("格{}({})", rule.cell, rule.hand.label())
+                        };
+                        let action_lbl = rule.action.label();
+                        self.config.gestures.grid_rules.push(rule);
                         gestures_changed = true;
                         if let Ok(mut st) = self.shared.lock() {
-                            st.last_gesture_event = format!(
-                                "✓ 已新增九宮格 {} ({}) → {}",
-                                self.new_grid_cell,
-                                self.new_grid_hand.label(),
-                                self.new_grid_action.label()
-                            );
+                            st.last_gesture_event =
+                                format!("✓ 已新增九宮格 {} → {}", rule_desc, action_lbl);
                         }
                     }
 
@@ -3050,16 +3136,25 @@ impl KinectTiltApp {
                         ui.separator();
                         let mut del_grid_idx: Option<usize> = None;
                         for (idx, rule) in self.config.gestures.grid_rules.iter().enumerate() {
+                            let label = if rule.use_and {
+                                format!(
+                                    "格{} · {} 且 格{} · {} → {}",
+                                    rule.cell,
+                                    rule.hand.label(),
+                                    rule.cell_b,
+                                    rule.hand_b.label(),
+                                    rule.action.label()
+                                )
+                            } else {
+                                format!(
+                                    "格{} · {} (即觸發) → {}",
+                                    rule.cell,
+                                    rule.hand.label(),
+                                    rule.action.label()
+                                )
+                            };
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "格{} · {} → {}",
-                                        rule.cell,
-                                        rule.hand.label(),
-                                        rule.action.label()
-                                    ))
-                                    .size(12.0),
-                                );
+                                ui.label(egui::RichText::new(label).size(12.0));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
