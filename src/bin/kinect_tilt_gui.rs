@@ -4216,6 +4216,24 @@ impl KinectTiltApp {
                                 }
                             });
                     });
+                    ui.add_space(4.0);
+                    let combo_active = self.config.avatar.head_mask != HeadMaskKind::None
+                        && self.config.avatar.outfit != OutfitOverlayKind::None
+                        && self.config.avatar.full_body_avatar == FullBodyAvatarKind::None;
+                    let hint_txt = if combo_active {
+                        "✓ 已觸發聯動模式：同時套用頭套＋換裝，已隱藏真人並僅以背景＋模擬替身合成。"
+                    } else {
+                        "提示：若同時套用「動態頭套」與「AR 虛擬換裝」，將自動隱藏真人僅保留背景＋模擬替身。"
+                    };
+                    ui.label(
+                        egui::RichText::new(hint_txt)
+                            .size(11.5)
+                            .color(if combo_active {
+                                egui::Color32::from_rgb(130, 225, 160)
+                            } else {
+                                egui::Color32::from_rgb(165, 175, 195)
+                            }),
+                    );
                 });
             });
 

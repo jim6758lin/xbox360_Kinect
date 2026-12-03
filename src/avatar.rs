@@ -292,10 +292,13 @@ impl AvatarProcessor {
         }
     }
 
-    /// 判斷目前設定是否需要前景去背遮罩（全身替身模式直接以背景整張覆蓋，不需去背遮罩也不會邊緣閃爍）
+    /// 判斷目前設定是否需要前景去背遮罩（全身替身或「頭套＋換裝」聯動模式皆直接以背景覆蓋，不需去背遮罩）
     pub fn needs_fg_mask(settings: &AvatarSettings) -> bool {
+        let combo_virtual_avatar =
+            settings.head_mask != HeadMaskKind::None && settings.outfit != OutfitOverlayKind::None;
         settings.enabled
             && settings.full_body_avatar == FullBodyAvatarKind::None
+            && !combo_virtual_avatar
             && (settings.silhouette_material != SilhouetteMaterial::Normal || settings.enable_clones)
     }
 
@@ -378,6 +381,9 @@ impl AvatarProcessor {
             hand_gesture.is_some_and(|g| g.contains("讚") || g.contains("搖滾") || g.contains("比 1"));
         let is_fist = hand_gesture.is_some_and(|g| g.contains("拳"));
 
+        let combo_virtual_avatar =
+            settings.head_mask != HeadMaskKind::None && settings.outfit != OutfitOverlayKind::None;
+
         // 1. 若啟用「全身虛擬角色替身」：直接以純淨背景（離席背景／虛擬背景）覆蓋整張畫面，
         //    完全不出現真人本體與去背邊緣抖動，再由全身虛擬偶依骨架即時演出
         if settings.full_body_avatar != FullBodyAvatarKind::None {
@@ -425,41 +431,40 @@ impl AvatarProcessor {
                         draw_full_body_voxel(rgba, &effective_pose, is_love, is_cool);
                     }
                 }
-                for ((m, now_px), bg_px) in self
-                    .avatar_fg_mask
-                    .iter_mut()
-                    .zip(rgba.chunks_exact(4))
-                    .zip(self.src_copy.chunks_exact(4))
-                {
-                    let diff = (now_px[0] as i32 - bg_px[0] as i32).abs()
-                        + (now_px[1] as i32 - bg_px[1] as i32).abs()
-                        + (now_px[2] as i32 - bg_px[2] as i32).abs();
-                    *m = if diff > 14 { 255 } else { 0 };
-                }
+                Self::update_diff_mask(&mut self.avatar_fg_mask, rgba, &self.src_copy);
             }
         } else {
-            self.has_avatar_fg_mask = false;
-            // 2. 非全身替身模式時，套用「輪廓材質變身」與「影分身之術」
-            if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
-                if settings.silhouette_material != SilhouetteMaterial::Normal {
-                    self.src_copy.copy_from_slice(rgba);
-                    apply_silhouette_material(
-                        rgba,
-                        &self.src_copy,
-                        mask,
-                        settings.silhouette_material,
-                        elapsed,
-                    );
-                }
+            // 2. 若同時選用「動態頭套」與「AR 虛擬換裝 / 配件」，聯動隱藏真人本體，僅以背景＋模擬替身合成
+            if combo_virtual_avatar {
+                replace_entire_frame_with_bg(rgba, bg_rgba);
+                self.src_copy.copy_from_slice(rgba);
+                let effective_pose = self.resolve_pose_with_fallback(self.smooth_pose);
+                draw_simulated_combo_body_base(rgba, &effective_pose);
+                self.has_avatar_fg_mask = true;
+            } else {
+                self.has_avatar_fg_mask = false;
+                // 非全身／非聯動模式時，套用「輪廓材質變身」與「影分身之術」
+                if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
+                    if settings.silhouette_material != SilhouetteMaterial::Normal {
+                        self.src_copy.copy_from_slice(rgba);
+                        apply_silhouette_material(
+                            rgba,
+                            &self.src_copy,
+                            mask,
+                            settings.silhouette_material,
+                            elapsed,
+                        );
+                    }
 
-                if settings.enable_clones {
-                    self.apply_shadow_clones(rgba, mask);
-                } else if !self.clone_history.is_empty() {
-                    self.clone_history.clear();
+                    if settings.enable_clones {
+                        self.apply_shadow_clones(rgba, mask);
+                    } else if !self.clone_history.is_empty() {
+                        self.clone_history.clear();
+                    }
                 }
             }
 
-            // 3. 套用「AR 虛擬換裝／配件」（保留真實臉部，使用平滑骨架即時跟隨雙臂與軀幹動作）
+            // 3. 套用「AR 虛擬換裝／配件」（使用平滑骨架即時跟隨雙臂與軀幹動作）
             if settings.outfit != OutfitOverlayKind::None {
                 let effective_pose = self.resolve_pose_with_fallback(self.smooth_pose);
                 match settings.outfit {
@@ -529,6 +534,25 @@ impl AvatarProcessor {
                     }
                 }
             }
+        }
+
+        // 若為「頭套＋換裝」聯動模式，待頭套與服裝皆繪製完成後再產生完整替身輪廓遮罩
+        if settings.full_body_avatar == FullBodyAvatarKind::None && combo_virtual_avatar {
+            Self::update_diff_mask(&mut self.avatar_fg_mask, rgba, &self.src_copy);
+        }
+    }
+
+    /// 依背景與渲染後影格像素差異產生虛擬角色輪廓遮罩（供火焰氣場等輪廓特效使用）
+    fn update_diff_mask(mask_out: &mut [u8], now_rgba: &[u8], bg_rgba: &[u8]) {
+        for ((m, now_px), bg_px) in mask_out
+            .iter_mut()
+            .zip(now_rgba.chunks_exact(4))
+            .zip(bg_rgba.chunks_exact(4))
+        {
+            let diff = (now_px[0] as i32 - bg_px[0] as i32).abs()
+                + (now_px[1] as i32 - bg_px[1] as i32).abs()
+                + (now_px[2] as i32 - bg_px[2] as i32).abs();
+            *m = if diff > 14 { 255 } else { 0 };
         }
     }
 
@@ -1598,6 +1622,65 @@ fn draw_oriented_glove(
     }
 }
 
+/// 在「動態頭套＋AR 換裝」聯動模式下繪製模擬頸部與簡約軀幹／手臂底座，避免頭套與翅膀／配件懸空
+fn draw_simulated_combo_body_base(rgba: &mut [u8], pose: &AvatarPoseInput) {
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 225.0));
+    let head = pose.head_px.unwrap_or((sc.0, sc.1 - 75.0));
+    let sl = pose.shoulder_left_px.unwrap_or((sc.0 + 65.0, sc.1 + 6.0));
+    let sr = pose.shoulder_right_px.unwrap_or((sc.0 - 65.0, sc.1 + 6.0));
+    let hc = pose.hip_center_px.unwrap_or((sc.0, (sc.1 + 175.0).min(470.0)));
+    let sw = pose.shoulder_width_px.max(90.0);
+
+    // 繪製兩點間圓角連桿
+    let draw_seg = |buf: &mut [u8], a: (f32, f32), b: (f32, f32), half_w: f32, fill: [u8; 3]| {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let nx = -dy / len * half_w;
+        let ny = dx / len * half_w;
+        draw_oriented_quad(
+            buf,
+            (a.0 + nx, a.1 + ny),
+            (a.0 - nx, a.1 - ny),
+            (b.0 - nx, b.1 - ny),
+            (b.0 + nx, b.1 + ny),
+            fill,
+            [26, 32, 44],
+            1.2,
+        );
+        draw_filled_circle(buf, a.0, a.1, half_w * 0.96, fill, 1.0);
+        draw_filled_circle(buf, b.0, b.1, half_w * 0.96, fill, 1.0);
+    };
+
+    // 頸部連接桿
+    draw_seg(rgba, head, sc, (sw * 0.13).clamp(9.0, 22.0), [68, 78, 98]);
+    // 簡約模擬軀幹底座（使天使光翼／披風／外套等在無真人時仍保有完整人形）
+    let torso_w = sw * 0.38;
+    draw_oriented_quad(
+        rgba,
+        (sl.0, sl.1),
+        (sr.0, sr.1),
+        (hc.0 - torso_w * 0.72, hc.1),
+        (hc.0 + torso_w * 0.72, hc.1),
+        [44, 52, 68],
+        [26, 32, 44],
+        1.5,
+    );
+    let arm_r = (sw * 0.10).clamp(7.0, 17.0);
+    if let Some(el) = pose.elbow_left_px {
+        draw_seg(rgba, sl, el, arm_r, [56, 66, 86]);
+        if let Some(hl) = pose.hand_left_px {
+            draw_seg(rgba, el, hl, arm_r * 0.85, [68, 80, 104]);
+        }
+    }
+    if let Some(er) = pose.elbow_right_px {
+        draw_seg(rgba, sr, er, arm_r, [56, 66, 86]);
+        if let Some(hr) = pose.hand_right_px {
+            draw_seg(rgba, er, hr, arm_r * 0.85, [68, 80, 104]);
+        }
+    }
+}
+
 /// AR 虛擬換裝：🧥 男配裝（依參考圖拆解：灰黑無袖連帽背心＋淺灰袖管＋袋鼠口袋＋露指手套）
 fn draw_outfit_male_rig(rgba: &mut [u8], pose: &AvatarPoseInput) {
     let sc = pose.shoulder_center_px.unwrap_or((320.0, 250.0));
@@ -1857,7 +1940,21 @@ mod tests {
                 ..Default::default()
             };
             proc.apply_in_place(&mut frame, Some(&mask), Some(&bg), pose, None, &settings);
+            assert!(proc.active_silhouette_mask().is_none());
         }
+
+        // 驗證「動態頭套＋AR 換裝」聯動模式：清除真人像素並產出模擬替身輪廓遮罩
+        frame.fill(90);
+        let combo_settings = AvatarSettings {
+            enabled: true,
+            head_mask: HeadMaskKind::Cat,
+            outfit: OutfitOverlayKind::MaleOutfit,
+            ..Default::default()
+        };
+        assert!(!AvatarProcessor::needs_fg_mask(&combo_settings));
+        proc.apply_in_place(&mut frame, Some(&mask), Some(&bg), pose, None, &combo_settings);
+        assert!(proc.active_silhouette_mask().is_some());
+        assert_eq!(&frame[0..4], &bg[0..4]);
 
         assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
     }
