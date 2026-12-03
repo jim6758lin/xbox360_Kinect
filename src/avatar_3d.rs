@@ -10,10 +10,38 @@ use crate::avatar::AvatarPoseInput;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use kinect_vcam_ipc::{VCAM_HEIGHT, VCAM_WIDTH};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use wgpu::util::DeviceExt;
+
+/// 內建 3D 虛擬角色款式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Builtin3DModelKind {
+    #[default]
+    CyberGuardian,
+    ClassicMecha,
+}
+
+impl Builtin3DModelKind {
+    /// 回傳所有內建 3D 角色選項與中文標籤
+    pub fn all_with_labels() -> &'static [(Builtin3DModelKind, &'static str)] {
+        &[
+            (Builtin3DModelKind::CyberGuardian, "✨ 高精細 3D 賽博守護者"),
+            (Builtin3DModelKind::ClassicMecha, "🤖 經典 3D 方塊機甲"),
+        ]
+    }
+
+    /// 取得內建 3D 角色中文名稱
+    pub fn label(&self) -> &'static str {
+        Self::all_with_labels()
+            .iter()
+            .find(|(k, _)| k == self)
+            .map(|(_, l)| *l)
+            .unwrap_or("✨ 高精細 3D 賽博守護者")
+    }
+}
 
 /// 單一模型最大支援骨骼數量
 const MAX_JOINTS: usize = 256;
@@ -414,7 +442,8 @@ impl Avatar3DRenderer {
             ..Default::default()
         });
 
-        let model = Self::build_builtin_mecha_model(
+        let model = Self::build_builtin_model_by_kind(
+            Builtin3DModelKind::CyberGuardian,
             &device,
             &material_bind_group_layout,
             &white_tex_view,
@@ -600,14 +629,33 @@ impl Avatar3DRenderer {
         })
     }
 
-    /// 切換回內建 3D 機械人偶
-    pub fn load_builtin_model(&mut self) {
-        self.model = Self::build_builtin_mecha_model(
+    /// 切換回指定的內建 3D 虛擬角色
+    pub fn load_builtin_model(&mut self, kind: Builtin3DModelKind) {
+        self.model = Self::build_builtin_model_by_kind(
+            kind,
             &self.device,
             &self.material_bind_group_layout,
             &self.white_tex_view,
             &self.sampler,
         );
+    }
+
+    /// 依指定款式建構內建 3D 模型
+    fn build_builtin_model_by_kind(
+        kind: Builtin3DModelKind,
+        device: &wgpu::Device,
+        mat_layout: &wgpu::BindGroupLayout,
+        white_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> GpuModel {
+        match kind {
+            Builtin3DModelKind::CyberGuardian => {
+                Self::build_builtin_cyber_guardian_model(device, mat_layout, white_view, sampler)
+            }
+            Builtin3DModelKind::ClassicMecha => {
+                Self::build_builtin_mecha_model(device, mat_layout, white_view, sampler)
+            }
+        }
     }
 
     /// 取得目前載入的 3D 模型資訊摘要
@@ -1426,14 +1474,15 @@ impl Avatar3DRenderer {
         }
     }
 
-    /// 建構內建 15 骨骼 3D 機械人偶（支援完整手臂、肩膀、胸腹與頭部追蹤）
-    fn build_builtin_mecha_model(
-        device: &wgpu::Device,
-        mat_layout: &wgpu::BindGroupLayout,
-        white_view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
-    ) -> GpuModel {
-        // 定義 15 根骨骼階層
+    /// 建立標準 15 骨骼人形階層與靜止矩陣（供內建 3D 角色共用）
+    fn build_standard_15_bone_rig() -> (
+        Vec<RigNode>,
+        Vec<usize>,
+        Vec<Mat4>,
+        Vec<Quat>,
+        Vec<usize>,
+        Vec<Mat4>,
+    ) {
         let specs: &[(&str, Option<usize>, [f32; 3])] = &[
             ("hips", None, [0.0, 0.90, 0.0]),               // 0
             ("spine", Some(0), [0.0, 0.14, 0.0]),           // 1
@@ -1467,6 +1516,286 @@ impl Avatar3DRenderer {
         let skin_joints: Vec<usize> = (0..nodes.len()).collect();
         let inverse_bind_matrices: Vec<Mat4> =
             rest_world_mats.iter().map(|m| m.inverse()).collect();
+        (
+            nodes,
+            topo_order,
+            rest_world_mats,
+            rest_world_rots,
+            skin_joints,
+            inverse_bind_matrices,
+        )
+    }
+
+    /// 將幾何頂點與索引上傳至 GPU 並封裝為 `GpuModel`
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_builtin_gpu_model(
+        name: &str,
+        device: &wgpu::Device,
+        mat_layout: &wgpu::BindGroupLayout,
+        white_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        nodes: Vec<RigNode>,
+        topo_order: Vec<usize>,
+        rest_world_mats: Vec<Mat4>,
+        rest_world_rots: Vec<Quat>,
+        skin_joints: Vec<usize>,
+        inverse_bind_matrices: Vec<Mat4>,
+        verts: &[Vertex3D],
+        indices: &[u32],
+    ) -> GpuModel {
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("builtin_3d_vb"),
+            contents: bytemuck::cast_slice(verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("builtin_3d_ib"),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let material_bind_group = Self::create_material_bind_group(
+            device,
+            mat_layout,
+            white_view,
+            sampler,
+            [1.0, 1.0, 1.0, 1.0],
+            0.0,
+            false,
+        );
+        GpuModel {
+            name: name.to_string(),
+            nodes,
+            topo_order,
+            rest_world_mats,
+            rest_world_rots,
+            skin_joints,
+            inverse_bind_matrices,
+            humanoid: HumanoidBones {
+                hips: Some(0),
+                spine: Some(1),
+                chest: Some(2),
+                neck: Some(3),
+                head: Some(4),
+                left_upper_arm: Some(5),
+                left_lower_arm: Some(6),
+                left_hand: Some(7),
+                right_upper_arm: Some(8),
+                right_lower_arm: Some(9),
+                right_hand: Some(10),
+                left_upper_leg: Some(11),
+                left_lower_leg: Some(12),
+                right_upper_leg: Some(13),
+                right_lower_leg: Some(14),
+            },
+            primitives: vec![GpuPrimitive {
+                vertex_buffer,
+                index_buffer,
+                index_count: indices.len() as u32,
+                material_bind_group,
+                alpha_blend: false,
+                double_sided: false,
+                rigid_node: None,
+            }],
+            focus_y: 1.18,
+            camera_dist: 2.35,
+            facing_z: 1.0,
+            body_scale: 1.65,
+        }
+    }
+
+    /// 幾何輔助：於指定骨骼加入平滑 UV 橢球體（頭部、球形關節、反應爐核心）
+    #[allow(clippy::too_many_arguments)]
+    fn append_uv_sphere(
+        verts: &mut Vec<Vertex3D>,
+        indices: &mut Vec<u32>,
+        rest_world_mats: &[Mat4],
+        joint: usize,
+        offset: Vec3,
+        radii: Vec3,
+        seg_u: usize,
+        seg_v: usize,
+        color: [f32; 4],
+    ) {
+        let world_c = rest_world_mats[joint].w_axis.truncate() + offset;
+        let base = verts.len() as u32;
+        for iv in 0..=seg_v {
+            let v = iv as f32 / seg_v as f32;
+            let phi = v * std::f32::consts::PI;
+            let (sp, cp) = phi.sin_cos();
+            for iu in 0..=seg_u {
+                let u = iu as f32 / seg_u as f32;
+                let theta = u * std::f32::consts::TAU;
+                let (st, ct) = theta.sin_cos();
+                let dir = Vec3::new(sp * ct, cp, sp * st);
+                let pos = world_c + dir * radii;
+                let norm = (dir / radii.max(Vec3::splat(1e-4))).normalize_or(Vec3::Y);
+                verts.push(Vertex3D {
+                    pos: pos.to_array(),
+                    normal: norm.to_array(),
+                    uv: [u, v],
+                    color,
+                    joint_ids: [joint as u32, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+        let stride = (seg_u + 1) as u32;
+        for iv in 0..seg_v as u32 {
+            for iu in 0..seg_u as u32 {
+                let a = base + iv * stride + iu;
+                let b = a + stride;
+                indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+    }
+
+    /// 幾何輔助：於指定骨骼兩端點間加入漸縮圓柱體（流線四肢、天線耳翼、背翼）
+    #[allow(clippy::too_many_arguments)]
+    fn append_tapered_cylinder(
+        verts: &mut Vec<Vertex3D>,
+        indices: &mut Vec<u32>,
+        rest_world_mats: &[Mat4],
+        joint: usize,
+        p0_local: Vec3,
+        p1_local: Vec3,
+        r0: f32,
+        r1: f32,
+        segs: usize,
+        color: [f32; 4],
+    ) {
+        let origin = rest_world_mats[joint].w_axis.truncate();
+        let p0 = origin + p0_local;
+        let p1 = origin + p1_local;
+        let axis = (p1 - p0).normalize_or(Vec3::Y);
+        let up_ref = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        let tangent = axis.cross(up_ref).normalize();
+        let bitangent = axis.cross(tangent).normalize();
+
+        let base = verts.len() as u32;
+        for ring in [(p0, r0), (p1, r1)] {
+            for i in 0..=segs {
+                let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let (s, c) = ang.sin_cos();
+                let n = (tangent * c + bitangent * s).normalize();
+                let pos = ring.0 + n * ring.1;
+                verts.push(Vertex3D {
+                    pos: pos.to_array(),
+                    normal: n.to_array(),
+                    uv: [i as f32 / segs as f32, 0.0],
+                    color,
+                    joint_ids: [joint as u32, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+        let stride = (segs + 1) as u32;
+        for i in 0..segs as u32 {
+            let a = base + i;
+            let b = a + stride;
+            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
+        }
+    }
+
+    /// 建構內建高精細 3D 角色：✨ 高精細 3D 賽博守護者（曲面頭盔、天線耳翼、弧形護目鏡與發光雙眼、圓球關節與背翼）
+    fn build_builtin_cyber_guardian_model(
+        device: &wgpu::Device,
+        mat_layout: &wgpu::BindGroupLayout,
+        white_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> GpuModel {
+        let (nodes, topo_order, rest_world_mats, rest_world_rots, skin_joints, inverse_bind_matrices) =
+            Self::build_standard_15_bone_rig();
+
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+
+        let pearl_white = [0.92, 0.95, 0.99, 1.0];
+        let slate_metal = [0.22, 0.26, 0.35, 1.0];
+        let dark_frame = [0.10, 0.13, 0.19, 1.0];
+        let cyan_glow = [0.24, 0.90, 1.00, 1.0];
+        let gold_trim = [0.98, 0.78, 0.28, 1.0];
+        let cobalt_armor = [0.18, 0.45, 0.88, 1.0];
+
+        // 1. 骨盆與腰部裝甲（hips=0, spine=1）
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 0, Vec3::ZERO, Vec3::new(0.135, 0.085, 0.105), 16, 10, slate_metal);
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 0, Vec3::new(0.0, 0.03, 0.095), Vec3::new(0.045, 0.028, 0.022), 12, 8, gold_trim);
+        Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 1, Vec3::new(0.0, -0.02, 0.0), Vec3::new(0.0, 0.18, 0.0), 0.095, 0.122, 16, dark_frame);
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 1, Vec3::new(0.0, 0.08, 0.01), Vec3::new(0.125, 0.095, 0.10), 16, 10, slate_metal);
+
+        // 2. 胸甲、方舟反應爐核心、高領護頸與雙翼推進器（chest=2, neck=3）
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(0.0, 0.06, 0.01), Vec3::new(0.175, 0.135, 0.125), 20, 12, pearl_white);
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(0.0, 0.075, 0.115), Vec3::new(0.056, 0.056, 0.024), 16, 10, gold_trim);
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(0.0, 0.075, 0.128), Vec3::new(0.038, 0.038, 0.020), 16, 10, cyan_glow);
+        // 雙肩斜向賽博能量背翼
+        for side in [-1.0f32, 1.0] {
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.08, 0.08, -0.09), Vec3::new(side * 0.30, 0.24, -0.20), 0.034, 0.010, 10, cobalt_armor);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 2, Vec3::new(side * 0.08, 0.04, -0.09), Vec3::new(side * 0.26, 0.14, -0.18), 0.022, 0.008, 10, cyan_glow);
+        }
+        Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 3, Vec3::new(0.0, -0.02, 0.0), Vec3::new(0.0, 0.09, 0.0), 0.052, 0.046, 14, dark_frame);
+
+        // 3. 曲面頭盔、面罩、發光雙眼與賽博貓耳天線（head=4）
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.115, -0.005), Vec3::new(0.125, 0.132, 0.130), 22, 14, pearl_white);
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.105, 0.055), Vec3::new(0.098, 0.082, 0.075), 18, 12, dark_frame);
+        // 發光雙眼與額頭 V 形飾徽
+        for side in [-1.0f32, 1.0] {
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.042, 0.112, 0.118), Vec3::new(0.024, 0.015, 0.014), 12, 8, cyan_glow);
+            // 耳機圓盤與向上延伸的賽博天線耳翼
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.125, 0.115, 0.0), Vec3::new(0.022, 0.042, 0.042), 12, 8, gold_trim);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.085, 0.195, -0.01), Vec3::new(side * 0.145, 0.305, -0.03), 0.028, 0.006, 12, cobalt_armor);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(side * 0.085, 0.195, 0.006), Vec3::new(side * 0.135, 0.285, -0.015), 0.012, 0.004, 10, cyan_glow);
+        }
+        Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, 4, Vec3::new(0.0, 0.185, 0.115), Vec3::new(0.020, 0.020, 0.016), 12, 8, gold_trim);
+
+        // 4. 雙臂（球形肩關節、流線臂甲、前臂護腕與擬真手指）（left: 5,6,7 | right: 8,9,10）
+        for (upper, lower, hand, side) in [(5usize, 6usize, 7usize, -1.0f32), (8, 9, 10, 1.0)] {
+            // 肩甲與球形肩關節
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(0.0, 0.01, 0.0), Vec3::new(0.072, 0.068, 0.072), 16, 10, cobalt_armor);
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(side * 0.02, 0.035, 0.0), Vec3::new(0.062, 0.032, 0.058), 14, 8, gold_trim);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, upper, Vec3::new(0.0, -0.03, 0.0), Vec3::new(0.0, -0.24, 0.0), 0.046, 0.038, 14, pearl_white);
+            // 肘關節球與前臂護腕
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::ZERO, Vec3::new(0.040, 0.040, 0.040), 12, 8, slate_metal);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::new(0.0, -0.02, 0.0), Vec3::new(0.0, -0.22, 0.0), 0.042, 0.034, 14, slate_metal);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, lower, Vec3::new(side * 0.036, -0.05, 0.0), Vec3::new(side * 0.030, -0.19, 0.0), 0.011, 0.008, 8, cyan_glow);
+            // 手掌與拇指／四指輪廓
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, hand, Vec3::new(0.0, -0.035, 0.0), Vec3::new(0.038, 0.048, 0.030), 12, 8, pearl_white);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, hand, Vec3::new(-side * 0.025, -0.03, 0.015), Vec3::new(-side * 0.048, -0.068, 0.028), 0.012, 0.008, 8, gold_trim);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, hand, Vec3::new(0.0, -0.07, 0.0), Vec3::new(0.0, -0.115, 0.008), 0.026, 0.016, 10, slate_metal);
+        }
+
+        // 5. 雙腿（髖關節球、流線大腿／小腿護甲與膝關節）（left: 11,12 | right: 13,14）
+        for (thigh, shin) in [(11usize, 12usize), (13, 14)] {
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, thigh, Vec3::ZERO, Vec3::new(0.062, 0.062, 0.062), 14, 10, slate_metal);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, thigh, Vec3::new(0.0, -0.04, 0.0), Vec3::new(0.0, -0.38, 0.0), 0.064, 0.048, 14, pearl_white);
+            Self::append_uv_sphere(&mut verts, &mut indices, &rest_world_mats, shin, Vec3::ZERO, Vec3::new(0.052, 0.052, 0.056), 14, 10, gold_trim);
+            Self::append_tapered_cylinder(&mut verts, &mut indices, &rest_world_mats, shin, Vec3::new(0.0, -0.04, 0.0), Vec3::new(0.0, -0.40, 0.0), 0.054, 0.040, 14, cobalt_armor);
+        }
+
+        Self::finalize_builtin_gpu_model(
+            "高精細 3D 賽博守護者",
+            device,
+            mat_layout,
+            white_view,
+            sampler,
+            nodes,
+            topo_order,
+            rest_world_mats,
+            rest_world_rots,
+            skin_joints,
+            inverse_bind_matrices,
+            &verts,
+            &indices,
+        )
+    }
+
+    /// 建構內建 15 骨骼經典 3D 方塊機甲人偶（支援完整手臂、肩膀、胸腹與頭部追蹤）
+    fn build_builtin_mecha_model(
+        device: &wgpu::Device,
+        mat_layout: &wgpu::BindGroupLayout,
+        white_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> GpuModel {
+        let (nodes, topo_order, rest_world_mats, rest_world_rots, skin_joints, inverse_bind_matrices) =
+            Self::build_standard_15_bone_rig();
 
         let mut verts = Vec::new();
         let mut indices = Vec::new();
@@ -1532,65 +1861,21 @@ impl Avatar3DRenderer {
         add_box(13, Vec3::new(0.0, -0.19, 0.0), Vec3::new(0.06, 0.19, 0.06), armor_light);
         add_box(14, Vec3::new(0.0, -0.20, 0.0), Vec3::new(0.052, 0.20, 0.052), armor_dark);
 
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mecha_vb"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mecha_ib"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let material_bind_group = Self::create_material_bind_group(
+        Self::finalize_builtin_gpu_model(
+            "經典 3D 方塊機甲",
             device,
             mat_layout,
             white_view,
             sampler,
-            [1.0, 1.0, 1.0, 1.0],
-            0.0,
-            false,
-        );
-
-        GpuModel {
-            name: "內建 3D 機甲人偶".to_string(),
             nodes,
             topo_order,
             rest_world_mats,
             rest_world_rots,
             skin_joints,
             inverse_bind_matrices,
-            humanoid: HumanoidBones {
-                hips: Some(0),
-                spine: Some(1),
-                chest: Some(2),
-                neck: Some(3),
-                head: Some(4),
-                left_upper_arm: Some(5),
-                left_lower_arm: Some(6),
-                left_hand: Some(7),
-                right_upper_arm: Some(8),
-                right_lower_arm: Some(9),
-                right_hand: Some(10),
-                left_upper_leg: Some(11),
-                left_lower_leg: Some(12),
-                right_upper_leg: Some(13),
-                right_lower_leg: Some(14),
-            },
-            primitives: vec![GpuPrimitive {
-                vertex_buffer,
-                index_buffer,
-                index_count: indices.len() as u32,
-                material_bind_group,
-                alpha_blend: false,
-                double_sided: false,
-                rigid_node: None,
-            }],
-            focus_y: 1.18,
-            camera_dist: 2.35,
-            facing_z: 1.0,
-            body_scale: 1.65,
-        }
+            &verts,
+            &indices,
+        )
     }
 }
 

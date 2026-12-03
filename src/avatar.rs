@@ -178,6 +178,7 @@ pub struct AvatarSettings {
     pub outfit: OutfitOverlayKind,
     pub custom_head_png: String,
     pub vrm_model_path: String,
+    pub builtin_3d_model: crate::avatar_3d::Builtin3DModelKind,
     pub head_scale: f32,
     pub head_y_offset: f32,
     pub outfit_scale: f32,
@@ -194,6 +195,7 @@ impl Default for AvatarSettings {
             outfit: OutfitOverlayKind::None,
             custom_head_png: String::new(),
             vrm_model_path: String::new(),
+            builtin_3d_model: crate::avatar_3d::Builtin3DModelKind::CyberGuardian,
             head_scale: 1.0,
             head_y_offset: 0.0,
             outfit_scale: 1.0,
@@ -293,13 +295,13 @@ impl AvatarProcessor {
         renderer.load_vrm_or_glb(path)
     }
 
-    /// 重設回內建 3D 機甲人偶
-    pub fn reset_builtin_3d_model(&mut self) -> String {
-        if let Some(renderer) = self.renderer_3d.as_mut() {
-            renderer.load_builtin_model();
-            format!("已重設為 {}", renderer.model_summary())
+    /// 切換／重設為指定的內建 3D 虛擬角色
+    pub fn reset_builtin_3d_model(&mut self, kind: crate::avatar_3d::Builtin3DModelKind) -> String {
+        if let Ok(renderer) = self.ensure_3d_renderer() {
+            renderer.load_builtin_model(kind);
+            format!("✓ 已切換為 {}", renderer.model_summary())
         } else {
-            "已重設為內建 3D 機甲人偶".to_string()
+            format!("已設定為 {}", kind.label())
         }
     }
 

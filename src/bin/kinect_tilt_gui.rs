@@ -175,6 +175,7 @@ enum WorkerCommand {
     UpdateAvatar(AvatarSettings),
     LoadCustomAvatarHead(String),
     LoadVrmModel(String),
+    SelectBuiltin3DModel(kinect_tilt::avatar_3d::Builtin3DModelKind),
     SpawnParticles(ParticleKind),
     TriggerLightning,
     TriggerSword,
@@ -592,7 +593,7 @@ fn spawn_capture_worker(
                 }
             }
         }
-        // 若設定中已有 3D VRM/GLB 模型路徑，啟動時先預載
+        // 若設定中已有 3D VRM/GLB 模型路徑，啟動時先預載；否則依內建 3D 款式準備
         if !avatar.vrm_model_path.trim().is_empty() {
             let res = avatar_processor.load_vrm_or_glb(Path::new(&avatar.vrm_model_path));
             if let Ok(mut st) = shared.lock() {
@@ -601,6 +602,10 @@ fn spawn_capture_worker(
                     Err(e) => e,
                 };
             }
+        } else if avatar.builtin_3d_model
+            != kinect_tilt::avatar_3d::Builtin3DModelKind::CyberGuardian
+        {
+            let _ = avatar_processor.reset_builtin_3d_model(avatar.builtin_3d_model);
         }
 
         let mut pending_angle: Option<i32> = None;
@@ -780,13 +785,21 @@ fn spawn_capture_worker(
                     }
                     WorkerCommand::LoadVrmModel(path_str) => {
                         let status = if path_str.trim().is_empty() {
-                            avatar_processor.reset_builtin_3d_model()
+                            avatar_processor.reset_builtin_3d_model(avatar.builtin_3d_model)
                         } else {
                             match avatar_processor.load_vrm_or_glb(Path::new(&path_str)) {
                                 Ok(msg) => msg,
                                 Err(e) => e,
                             }
                         };
+                        if let Ok(mut st) = shared.lock() {
+                            st.avatar_status = status;
+                        }
+                        ctx.request_repaint();
+                    }
+                    WorkerCommand::SelectBuiltin3DModel(kind) => {
+                        avatar.builtin_3d_model = kind;
+                        let status = avatar_processor.reset_builtin_3d_model(kind);
                         if let Ok(mut st) = shared.lock() {
                             st.avatar_status = status;
                         }
@@ -4191,6 +4204,33 @@ impl KinectTiltApp {
                     if self.config.avatar.full_body_avatar == FullBodyAvatarKind::Model3D {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
+                            ui.label("內建 3D 款式：");
+                            egui::ComboBox::from_id_salt("builtin_3d_kind")
+                                .width(ui.available_width())
+                                .selected_text(self.config.avatar.builtin_3d_model.label())
+                                .show_ui(ui, |ui| {
+                                    for &(kind, lbl) in
+                                        kinect_tilt::avatar_3d::Builtin3DModelKind::all_with_labels()
+                                    {
+                                        if ui
+                                            .selectable_label(
+                                                self.config.avatar.builtin_3d_model == kind,
+                                                lbl,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.config.avatar.builtin_3d_model = kind;
+                                            self.config.avatar.vrm_model_path.clear();
+                                            let _ = self
+                                                .cmd_tx
+                                                .send(WorkerCommand::SelectBuiltin3DModel(kind));
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
                             if ui.button("📂 載入 VRM / GLB 模型...").clicked() {
                                 if let Some(path) = pick_vrm_or_glb_model() {
                                     self.config.avatar.vrm_model_path = path.clone();
@@ -4201,7 +4241,7 @@ impl KinectTiltApp {
                                 }
                             }
                             if !self.config.avatar.vrm_model_path.is_empty()
-                                && ui.button("重設內建 3D 人偶").clicked()
+                                && ui.button("切回內建 3D 角色").clicked()
                             {
                                 self.config.avatar.vrm_model_path.clear();
                                 let _ = self
@@ -4211,8 +4251,10 @@ impl KinectTiltApp {
                             }
                         });
                         let model_hint = if self.config.avatar.vrm_model_path.is_empty() {
-                            "目前使用：內建 3D 機甲人偶（支援 Kinect 與一般 Webcam 即時動作追蹤）"
-                                .to_string()
+                            format!(
+                                "目前使用：{}（支援 Kinect 與一般 Webcam 即時動作追蹤）",
+                                self.config.avatar.builtin_3d_model.label()
+                            )
                         } else {
                             format!("目前模型：{}", self.config.avatar.vrm_model_path)
                         };
