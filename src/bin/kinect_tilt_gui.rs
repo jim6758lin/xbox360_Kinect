@@ -1613,6 +1613,8 @@ struct KinectTiltApp {
     autostart_status: String,
     detached_preview: bool,
     detached_always_on_top: bool,
+    detached_show_palm_aura: bool,
+    detached_fullscreen: bool,
     detached_size: egui::Vec2,
 }
 
@@ -1688,6 +1690,8 @@ impl KinectTiltApp {
             autostart_status: String::new(),
             detached_preview: false,
             detached_always_on_top: true,
+            detached_show_palm_aura: true,
+            detached_fullscreen: false,
             detached_size: egui::vec2(480.0, 360.0),
         }
     }
@@ -1904,6 +1908,8 @@ impl KinectTiltApp {
 
         let mut close_now = false;
         let mut toggle_top = false;
+        let mut toggle_aura = false;
+        let mut toggle_fullscreen = false;
         let mut new_size = self.detached_size;
 
         ctx.show_viewport_immediate(viewport_id, builder, |vctx, _class| {
@@ -1911,9 +1917,11 @@ impl KinectTiltApp {
                 close_now = true;
                 return;
             }
-            if let Some(rect) = vctx.input(|i| i.viewport().inner_rect) {
-                if rect.width() >= 200.0 && rect.height() >= 150.0 {
-                    new_size = rect.size();
+            if !self.detached_fullscreen {
+                if let Some(rect) = vctx.input(|i| i.viewport().inner_rect) {
+                    if rect.width() >= 200.0 && rect.height() >= 150.0 {
+                        new_size = rect.size();
+                    }
                 }
             }
 
@@ -1954,6 +1962,15 @@ impl KinectTiltApp {
                                 ),
                                 egui::Color32::WHITE,
                             );
+                            if self.detached_show_palm_aura {
+                                let time_s = vctx.input(|i| i.time);
+                                draw_preview_qi_palms_from_shared(
+                                    &self.shared,
+                                    ui.painter(),
+                                    img_rect,
+                                    time_s,
+                                );
+                            }
                         }
                     } else {
                         ui.painter().text(
@@ -1975,6 +1992,35 @@ impl KinectTiltApp {
                                 .inner_margin(egui::Margin::symmetric(6, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
+                                        let aura_btn = egui::Button::new(
+                                            egui::RichText::new("✨ R/L 氣流").color(
+                                                if self.detached_show_palm_aura {
+                                                    egui::Color32::from_rgb(125, 211, 252)
+                                                } else {
+                                                    egui::Color32::from_rgb(148, 163, 184)
+                                                },
+                                            ),
+                                        )
+                                        .small();
+                                        if ui
+                                            .add(aura_btn)
+                                            .on_hover_text("開啟／關閉獨立視窗 L(藍) / R(紅) 掌心氣流定位")
+                                            .clicked()
+                                        {
+                                            toggle_aura = true;
+                                        }
+                                        let fs_lbl = if self.detached_fullscreen {
+                                            "🗗 還原"
+                                        } else {
+                                            "⛶ 全螢幕"
+                                        };
+                                        if ui
+                                            .small_button(fs_lbl)
+                                            .on_hover_text("切換獨立視窗放大全螢幕／還原視窗")
+                                            .clicked()
+                                        {
+                                            toggle_fullscreen = true;
+                                        }
                                         let pin_lbl = if self.detached_always_on_top {
                                             "📌 置頂中"
                                         } else {
@@ -2029,6 +2075,9 @@ impl KinectTiltApp {
                         });
                 });
 
+            if toggle_fullscreen {
+                vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!self.detached_fullscreen));
+            }
             if toggle_top {
                 let next_level = if !self.detached_always_on_top {
                     egui::WindowLevel::AlwaysOnTop
@@ -2042,12 +2091,21 @@ impl KinectTiltApp {
             }
         });
 
-        self.detached_size = new_size;
+        if !self.detached_fullscreen {
+            self.detached_size = new_size;
+        }
+        if toggle_aura {
+            self.detached_show_palm_aura = !self.detached_show_palm_aura;
+        }
+        if toggle_fullscreen {
+            self.detached_fullscreen = !self.detached_fullscreen;
+        }
         if toggle_top {
             self.detached_always_on_top = !self.detached_always_on_top;
         }
         if close_now {
             self.detached_preview = false;
+            self.detached_fullscreen = false;
         }
     }
 
@@ -2308,35 +2366,9 @@ impl KinectTiltApp {
                             }
                         }
 
-                        // 若開啟九宮格或偵測到掌心位置，僅於「控制中心預覽畫布」疊加半透明流動氣功定位光暈（L 藍色、R 紅色），絕不影響對外串流畫面
-                        let (preview_l, preview_r) = self
-                            .shared
-                            .lock()
-                            .map(|st| (st.preview_left_palm_px, st.preview_right_palm_px))
-                            .unwrap_or((None, None));
+                        // 若開啟九宮格，僅於「控制中心預覽畫布」疊加半透明流動氣功定位光暈（L 藍色、R 紅色），絕不影響對外串流畫面
                         let time_s = ui.input(|i| i.time);
-                        if let Some(lp) = preview_l {
-                            draw_qi_palm_aura(
-                                ui.painter(),
-                                rect,
-                                lp,
-                                "L",
-                                (56, 189, 248),
-                                (215, 245, 255),
-                                time_s,
-                            );
-                        }
-                        if let Some(rp) = preview_r {
-                            draw_qi_palm_aura(
-                                ui.painter(),
-                                rect,
-                                rp,
-                                "R",
-                                (248, 65, 80),
-                                (255, 220, 195),
-                                time_s + 1.3,
-                            );
-                        }
+                        draw_preview_qi_palms_from_shared(&self.shared, ui.painter(), rect, time_s);
                     }
                 } else {
                     draw_placeholder(ui, rect, "正在等待第一張攝影機影像...", None);
@@ -4775,6 +4807,41 @@ impl eframe::App for KinectTiltApp {
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// 從共享狀態讀取左右掌心座標並繪製半透明流動氣功定位光暈（主視窗預覽與獨立視訊視窗共用）
+fn draw_preview_qi_palms_from_shared(
+    shared: &Arc<Mutex<SharedState>>,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    time_s: f64,
+) {
+    let (preview_l, preview_r) = shared
+        .lock()
+        .map(|st| (st.preview_left_palm_px, st.preview_right_palm_px))
+        .unwrap_or((None, None));
+    if let Some(lp) = preview_l {
+        draw_qi_palm_aura(
+            painter,
+            rect,
+            lp,
+            "L",
+            (56, 189, 248),
+            (215, 245, 255),
+            time_s,
+        );
+    }
+    if let Some(rp) = preview_r {
+        draw_qi_palm_aura(
+            painter,
+            rect,
+            rp,
+            "R",
+            (248, 65, 80),
+            (255, 220, 195),
+            time_s + 1.3,
+        );
     }
 }
 
