@@ -58,6 +58,7 @@ pub enum GestureAction {
     EnergySword,
     PlaqueHaoBangBang,
     FlameAura,
+    BasketballShot,
     VolumeUp,
     VolumeDown,
     VolumeMute,
@@ -79,6 +80,7 @@ impl GestureAction {
             (GestureAction::EnergySword, "特效：右手發光長劍 (10秒)"),
             (GestureAction::PlaqueHaoBangBang, "特效：掉落「好棒棒~」扁額"),
             (GestureAction::FlameAura, "特效：熊熊火焰鬥氣 (6秒)"),
+            (GestureAction::BasketballShot, "特效：投籃空心入網"),
             (GestureAction::VolumeUp, "系統：音量調大"),
             (GestureAction::VolumeDown, "系統：音量調小"),
             (GestureAction::VolumeMute, "系統：靜音切換"),
@@ -105,6 +107,7 @@ pub enum GridHandTarget {
     RightHand,
     LeftHand,
     EitherHand,
+    BothHands,
 }
 
 impl GridHandTarget {
@@ -113,7 +116,8 @@ impl GridHandTarget {
         &[
             (GridHandTarget::RightHand, "右手"),
             (GridHandTarget::LeftHand, "左手"),
-            (GridHandTarget::EitherHand, "左或右手"),
+            (GridHandTarget::EitherHand, "左手或右手"),
+            (GridHandTarget::BothHands, "左手和右手"),
         ]
     }
 
@@ -122,7 +126,8 @@ impl GridHandTarget {
         match self {
             GridHandTarget::RightHand => "右手",
             GridHandTarget::LeftHand => "左手",
-            GridHandTarget::EitherHand => "左或右手",
+            GridHandTarget::EitherHand => "左手或右手",
+            GridHandTarget::BothHands => "左手和右手",
         }
     }
 }
@@ -160,14 +165,14 @@ impl Default for GestureSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            on_clap: GestureAction::Particles(ParticleKind::Clap),
-            on_wave_right: GestureAction::Particles(ParticleKind::Sparkle),
+            on_clap: GestureAction::None,
+            on_wave_right: GestureAction::None,
             on_wave_left: GestureAction::None,
-            on_hands_up: GestureAction::FlameAura,
-            on_hands_on_head: GestureAction::LightningStrike,
+            on_hands_up: GestureAction::None,
+            on_hands_on_head: GestureAction::None,
             on_right_hand_head: GestureAction::None,
-            on_left_hand_head: GestureAction::PlaqueHaoBangBang,
-            on_right_arm_90: GestureAction::EnergySword,
+            on_left_hand_head: GestureAction::None,
+            on_right_arm_90: GestureAction::None,
             on_left_arm_up: GestureAction::None,
             on_punch_right: GestureAction::None,
             on_punch_left: GestureAction::None,
@@ -740,6 +745,9 @@ impl GestureRecognizer {
                 GridHandTarget::EitherHand => {
                     left_cell == Some(rule.cell) || right_cell == Some(rule.cell)
                 }
+                GridHandTarget::BothHands => {
+                    left_cell == Some(rule.cell) && right_cell == Some(rule.cell)
+                }
             };
             if check_hold_with_grace(
                 matched,
@@ -855,7 +863,6 @@ pub struct ParticleSystem {
     plaque: Option<PlaqueEffect>,
     flame_aura: Option<FlameAuraEffect>,
     basketball: Option<BasketballPhase>,
-    hands_together_above_since: Option<Instant>,
     basketball_cooldown_until: Instant,
     plaque_sprite: Option<Vec<u8>>,
     plaque_w: usize,
@@ -875,7 +882,6 @@ impl ParticleSystem {
             plaque: None,
             flame_aura: None,
             basketball: None,
-            hands_together_above_since: None,
             basketball_cooldown_until: Instant::now() - Duration::from_secs(5),
             plaque_sprite: sprite,
             plaque_w: pw,
@@ -1080,7 +1086,7 @@ impl ParticleSystem {
         self.update_and_render_basketball(rgba, overlay, dt, now);
     }
 
-    /// 處理頭頂雙手持球、分開投出（45°飛出）與 2 秒後右上角籃球架空心入網
+    /// 處理投籃飛出（45°飛出）與 2 秒後右上角籃球架空心入網（僅於使用者綁定或手動觸發時執行）
     fn update_and_render_basketball(
         &mut self,
         rgba: &mut [u8],
@@ -1088,29 +1094,6 @@ impl ParticleSystem {
         dt: f32,
         now: Instant,
     ) {
-        // 若尚未進入投籃流程，偵測「雙手拳頭在頭上靠攏」持球
-        if self.basketball.is_none() {
-            if now >= self.basketball_cooldown_until
-                && overlay.hands_above_head
-                && overlay.hand_span_m < 0.30
-            {
-                if let (Some(lh), Some(rh)) = (overlay.left_hand_px, overlay.right_hand_px) {
-                    let since = self.hands_together_above_since.get_or_insert(now);
-                    if now.duration_since(*since) >= Duration::from_millis(120) {
-                        let mid = ((lh.0 + rh.0) * 0.5, (lh.1 + rh.1) * 0.5 - 12.0);
-                        self.basketball = Some(BasketballPhase::Holding {
-                            pos: mid,
-                            min_span: overlay.hand_span_m,
-                            lost_time: 0.0,
-                        });
-                        self.hands_together_above_since = None;
-                    }
-                }
-            } else {
-                self.hands_together_above_since = None;
-            }
-        }
-
         let mut next_state: Option<BasketballPhase> = None;
         let mut clear_state = false;
 

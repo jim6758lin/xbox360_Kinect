@@ -459,6 +459,9 @@ fn update_skeleton_tracking_and_triggers(
             GestureAction::FlameAura => {
                 particles.trigger_flame_aura();
             }
+            GestureAction::BasketballShot => {
+                particles.trigger_basketball_shot();
+            }
             GestureAction::VolumeUp
             | GestureAction::VolumeDown
             | GestureAction::VolumeMute
@@ -2943,6 +2946,26 @@ impl KinectTiltApp {
                             if let Ok(mut st) = self.shared.lock() {
                                 st.last_gesture_event =
                                     "✓ 已套用並儲存手勢設定（立即生效且為下次預設）".to_string();
+                            }
+                        }
+                        if ui
+                            .button("🧹 全部設為不觸發")
+                            .on_hover_text("將所有內建手勢重設為「不觸發」，僅保留自訂觸發規則")
+                            .clicked()
+                        {
+                            let custom_poses = self.config.gestures.custom_poses.clone();
+                            let grid_rules = self.config.gestures.grid_rules.clone();
+                            let enabled = self.config.gestures.enabled;
+                            self.config.gestures = GestureSettings {
+                                enabled,
+                                custom_poses,
+                                grid_rules,
+                                ..GestureSettings::default()
+                            };
+                            gestures_changed = true;
+                            if let Ok(mut st) = self.shared.lock() {
+                                st.last_gesture_event =
+                                    "已將所有內建手勢清空為「不觸發」".to_string();
                             }
                         }
                     });
