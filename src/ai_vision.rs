@@ -23,7 +23,21 @@ const POSE_W: usize = 192;
 const POSE_H: usize = 192;
 const HAND_W: usize = 224;
 const HAND_H: usize = 224;
+const FACE_W: usize = 256;
+const FACE_H: usize = 256;
 const KINECT_FOCAL_PX: f32 = 531.15;
+
+/// MediaPipe 478 點臉部關鍵點表情分析結果（左／右眼開合、張嘴、微笑與挑眉）
+#[derive(Debug, Clone)]
+pub struct FaceExpressionAnalysis {
+    pub expression_name: &'static str,
+    pub left_eye_open: f32,
+    pub right_eye_open: f32,
+    pub mouth_open: f32,
+    pub smile_ratio: f32,
+    pub brow_raise: f32,
+    pub confidence: f32,
+}
 
 /// 21 點手部骨架分析結果（含 5 指關節彎曲角度、指尖到手腕距離與辨識手勢）
 #[derive(Debug, Clone)]
@@ -67,9 +81,11 @@ pub struct AiVisionEngine {
     seg_kind: Option<SegModelKind>,
     pose_session: Option<Session>,
     hand_session: Option<Session>,
+    face_session: Option<Session>,
     seg_input_buf: Vec<f32>,
     pose_input_buf: Vec<u8>,
     hand_input_buf: Vec<f32>,
+    face_input_buf: Vec<f32>,
     seg_small_mask: Vec<f32>,
     last_head_box: Option<((f32, f32), f32)>,
     last_avatar_pose: AvatarPoseInput,
@@ -92,6 +108,7 @@ impl AiVisionEngine {
             .map(|d| d.join("selfie_segmentation.onnx"));
         let pose_path = model_dir.as_ref().map(|d| d.join("movenet_lightning.onnx"));
         let hand_path = model_dir.as_ref().map(|d| d.join("hand_landmark.onnx"));
+        let face_path = model_dir.as_ref().map(|d| d.join("face_landmark.onnx"));
 
         let mut seg_kind = None;
         let seg_session = env.as_ref().and_then(|e| {
@@ -118,6 +135,10 @@ impl AiVisionEngine {
             let p = hand_path.as_deref().filter(|p| p.exists())?;
             build_session(e, p)
         });
+        let face_session = env.as_ref().and_then(|e| {
+            let p = face_path.as_deref().filter(|p| p.exists())?;
+            build_session(e, p)
+        });
 
         let (seg_w, seg_h) = match seg_kind {
             Some(SegModelKind::ModNet) => (MODNET_W, MODNET_H),
@@ -130,9 +151,11 @@ impl AiVisionEngine {
             seg_kind,
             pose_session,
             hand_session,
+            face_session,
             seg_input_buf: vec![0.0f32; 3 * seg_h * seg_w],
             pose_input_buf: vec![0u8; POSE_H * POSE_W * 4],
             hand_input_buf: vec![0.0f32; HAND_H * HAND_W * 3],
+            face_input_buf: vec![0.0f32; FACE_H * FACE_W * 3],
             seg_small_mask: vec![0.0f32; seg_h * seg_w],
             last_head_box: None,
             last_avatar_pose: AvatarPoseInput::default(),
@@ -171,6 +194,11 @@ impl AiVisionEngine {
     /// 是否已成功載入 21 點手部／手指關節偵測模型
     pub fn has_hand_landmarks(&self) -> bool {
         self.hand_session.is_some()
+    }
+
+    /// 是否已成功載入 MediaPipe 478 點臉部表情偵測模型
+    pub fn has_face_landmarks(&self) -> bool {
+        self.face_session.is_some()
     }
 
     /// 執行 AI 人像去背推論，輸出 640×480 前景遮罩（0 = 背景, 255 = 人物）
@@ -471,37 +499,7 @@ impl AiVisionEngine {
         let x0 = (cx - half).clamp(0.0, VCAM_WIDTH as f32 - box_size);
         let y0 = (cy - half).clamp(0.0, VCAM_HEIGHT as f32 - box_size);
 
-        // 雙線性縮放至 224x224 NHWC Float32 [0.0..=1.0]
-        for dy in 0..HAND_H {
-            let sy_f = y0 + (dy as f32 + 0.5) * (box_size / HAND_H as f32) - 0.5;
-            let sy0 = (sy_f.floor().max(0.0) as usize).min(VCAM_HEIGHT - 1);
-            let sy1 = (sy0 + 1).min(VCAM_HEIGHT - 1);
-            let fy = (sy_f - sy0 as f32).clamp(0.0, 1.0);
-            for dx in 0..HAND_W {
-                let sx_f = x0 + (dx as f32 + 0.5) * (box_size / HAND_W as f32) - 0.5;
-                let sx0 = (sx_f.floor().max(0.0) as usize).min(VCAM_WIDTH - 1);
-                let sx1 = (sx0 + 1).min(VCAM_WIDTH - 1);
-                let fx = (sx_f - sx0 as f32).clamp(0.0, 1.0);
-
-                let i00 = (sy0 * VCAM_WIDTH + sx0) * 4;
-                let i10 = (sy0 * VCAM_WIDTH + sx1) * 4;
-                let i01 = (sy1 * VCAM_WIDTH + sx0) * 4;
-                let i11 = (sy1 * VCAM_WIDTH + sx1) * 4;
-                let w00 = (1.0 - fx) * (1.0 - fy);
-                let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;
-                let w11 = fx * fy;
-
-                let base = (dy * HAND_W + dx) * 3;
-                for c in 0..3 {
-                    let v = rgba[i00 + c] as f32 * w00
-                        + rgba[i10 + c] as f32 * w10
-                        + rgba[i01 + c] as f32 * w01
-                        + rgba[i11 + c] as f32 * w11;
-                    self.hand_input_buf[base + c] = v * (1.0 / 255.0);
-                }
-            }
-        }
+        Self::crop_roi_bilinear_nhwc(rgba, x0, y0, box_size, HAND_W, HAND_H, &mut self.hand_input_buf);
 
         let input_tensor =
             Tensor::from_array(([1usize, HAND_H, HAND_W, 3], self.hand_input_buf.clone())).ok()?;
@@ -571,6 +569,143 @@ impl AiVisionEngine {
             thumb_index_gap_ratio,
             gesture_name,
             palm_center_px,
+        })
+    }
+
+    /// 共用雙線性裁切縮放輔助（輸出 NHWC Float32 [0.0..=1.0] 供手部與臉部 ONNX 模型使用）
+    fn crop_roi_bilinear_nhwc(
+        rgba: &[u8],
+        x0: f32,
+        y0: f32,
+        box_size: f32,
+        dst_w: usize,
+        dst_h: usize,
+        out: &mut [f32],
+    ) {
+        for dy in 0..dst_h {
+            let sy_f = y0 + (dy as f32 + 0.5) * (box_size / dst_h as f32) - 0.5;
+            let sy0 = (sy_f.floor().max(0.0) as usize).min(VCAM_HEIGHT - 1);
+            let sy1 = (sy0 + 1).min(VCAM_HEIGHT - 1);
+            let fy = (sy_f - sy0 as f32).clamp(0.0, 1.0);
+            for dx in 0..dst_w {
+                let sx_f = x0 + (dx as f32 + 0.5) * (box_size / dst_w as f32) - 0.5;
+                let sx0 = (sx_f.floor().max(0.0) as usize).min(VCAM_WIDTH - 1);
+                let sx1 = (sx0 + 1).min(VCAM_WIDTH - 1);
+                let fx = (sx_f - sx0 as f32).clamp(0.0, 1.0);
+
+                let i00 = (sy0 * VCAM_WIDTH + sx0) * 4;
+                let i10 = (sy0 * VCAM_WIDTH + sx1) * 4;
+                let i01 = (sy1 * VCAM_WIDTH + sx0) * 4;
+                let i11 = (sy1 * VCAM_WIDTH + sx1) * 4;
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let base = (dy * dst_w + dx) * 3;
+                for c in 0..3 {
+                    let v = rgba[i00 + c] as f32 * w00
+                        + rgba[i10 + c] as f32 * w10
+                        + rgba[i01 + c] as f32 * w01
+                        + rgba[i11 + c] as f32 * w11;
+                    out[base + c] = v * (1.0 / 255.0);
+                }
+            }
+        }
+    }
+
+    /// 針對頭部區域執行 MediaPipe 478 點臉部關鍵點推論，計算眨眼、張嘴、微笑與挑眉表情
+    pub fn analyze_face_roi(
+        &mut self,
+        rgba: &[u8],
+        head_px: (f32, f32),
+        shoulder_width_px: f32,
+    ) -> Option<FaceExpressionAnalysis> {
+        let session = self.face_session.as_mut()?;
+        if rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
+            return None;
+        }
+
+        let box_size = (shoulder_width_px * 0.95).clamp(96.0, 260.0);
+        let half = box_size * 0.5;
+        let x0 = (head_px.0 - half).clamp(0.0, VCAM_WIDTH as f32 - box_size);
+        let y0 = (head_px.1 - half).clamp(0.0, VCAM_HEIGHT as f32 - box_size);
+
+        Self::crop_roi_bilinear_nhwc(rgba, x0, y0, box_size, FACE_W, FACE_H, &mut self.face_input_buf);
+
+        let input_tensor =
+            Tensor::from_array(([1usize, FACE_H, FACE_W, 3], self.face_input_buf.clone())).ok()?;
+        let outputs = session.run(ort::inputs![input_tensor]).ok()?;
+        let (_, lm_raw) = outputs[0].try_extract_tensor::<f32>().ok()?;
+        let (_, conf_raw) = outputs[1].try_extract_tensor::<f32>().ok()?;
+        if lm_raw.len() < 468 * 3 || conf_raw.is_empty() {
+            return None;
+        }
+
+        let raw_score = conf_raw[0];
+        let confidence = if (0.0..=1.0).contains(&raw_score) {
+            raw_score
+        } else {
+            1.0 / (1.0 + (-raw_score).exp())
+        };
+        if confidence < 0.35 {
+            return None;
+        }
+
+        let pt2 = |idx: usize| -> [f32; 2] {
+            let b = idx * 3;
+            [lm_raw[b], lm_raw[b + 1]]
+        };
+        let d2 = |a: [f32; 2], b: [f32; 2]| -> f32 {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+        };
+
+        let eye_span = d2(pt2(33), pt2(263)).max(16.0);
+        let left_eye_open =
+            (d2(pt2(159), pt2(145)) / d2(pt2(33), pt2(133)).max(6.0) / 0.32).clamp(0.0, 1.5);
+        let right_eye_open =
+            (d2(pt2(386), pt2(374)) / d2(pt2(362), pt2(263)).max(6.0) / 0.32).clamp(0.0, 1.5);
+
+        let mouth_w = d2(pt2(61), pt2(291)).max(8.0);
+        let mouth_h = d2(pt2(13), pt2(14));
+        let mouth_open = (mouth_h / mouth_w / 0.45).clamp(0.0, 1.5);
+
+        let corner_y = (pt2(61)[1] + pt2(291)[1]) * 0.5;
+        let center_y = (pt2(13)[1] + pt2(14)[1]) * 0.5;
+        let smile_ratio =
+            (((center_y - corner_y) / mouth_w) * 4.5 + ((mouth_w / eye_span) - 0.52) * 2.2)
+                .clamp(0.0, 1.5);
+
+        let brow_dist = ((pt2(159)[1] - pt2(105)[1]) + (pt2(386)[1] - pt2(334)[1])) * 0.5
+            / eye_span;
+        let brow_raise = ((brow_dist - 0.16) / 0.14).clamp(0.0, 1.5);
+
+        let expression_name = if mouth_open > 0.65 && brow_raise > 0.65 {
+            "😮 驚訝張嘴"
+        } else if mouth_open > 0.48 {
+            "😮 張嘴說話"
+        } else if left_eye_open < 0.38 && right_eye_open < 0.38 {
+            "😌 閉眼 / 眨眼"
+        } else if left_eye_open < 0.42 && right_eye_open > 0.58 {
+            "😉 左眼眨眼 (Wink)"
+        } else if right_eye_open < 0.42 && left_eye_open > 0.58 {
+            "😉 右眼眨眼 (Wink)"
+        } else if smile_ratio > 0.52 {
+            "😄 開心微笑"
+        } else if brow_raise > 0.72 {
+            "🤨 挑眉"
+        } else {
+            "😐 自然神情"
+        };
+
+        Some(FaceExpressionAnalysis {
+            expression_name,
+            left_eye_open,
+            right_eye_open,
+            mouth_open,
+            smile_ratio,
+            brow_raise,
+            confidence,
         })
     }
 }
@@ -809,5 +944,8 @@ mod tests {
         assert_eq!(mask.len(), VCAM_WIDTH * VCAM_HEIGHT);
         let _ = engine.estimate_skeleton(&rgba, true);
         let _ = engine.analyze_hand_roi(&rgba, (320.0, 240.0), Some((320.0, 340.0)));
+        if engine.has_face_landmarks() {
+            let _ = engine.analyze_face_roi(&rgba, (320.0, 180.0), 140.0);
+        }
     }
 }

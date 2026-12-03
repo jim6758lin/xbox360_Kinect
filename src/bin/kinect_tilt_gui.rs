@@ -664,6 +664,9 @@ fn spawn_capture_worker(
         let mut last_grid_cells: (Option<usize>, Option<usize>) = (None, None);
         let mut last_logged_finger_gesture = String::new();
         let mut last_finger_log_at = Instant::now() - Duration::from_secs(10);
+        let mut latest_face_expr: Option<kinect_tilt::ai_vision::FaceExpressionAnalysis> = None;
+        let mut last_logged_face_expr = String::new();
+        let mut last_face_log_at = Instant::now() - Duration::from_secs(10);
 
         loop {
             let cmd = if active_capture.is_some() {
@@ -1094,6 +1097,22 @@ fn spawn_capture_worker(
                         }
                     }
 
+                    // MediaPipe 478 點臉部表情推論（於去背／虛擬角色遮蓋臉部之前，直接從原始攝影機影像擷取）
+                    if frame_seq_counter % 2 == 0 && ai_engine.has_face_landmarks() {
+                        let face_pose = if is_webcam {
+                            ai_engine.latest_avatar_pose()
+                        } else {
+                            latest_kinect_avatar_pose
+                        };
+                        if let Some(hpx) = face_pose.head_px {
+                            latest_face_expr = ai_engine.analyze_face_roi(
+                                &local_rgba,
+                                hpx,
+                                face_pose.shoulder_width_px.max(110.0),
+                            );
+                        }
+                    }
+
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
 
                     // 套用「虛擬角色」引擎（輪廓材質變身、影分身、全身偶替身、AR 換裝與動態頭套）
@@ -1279,6 +1298,29 @@ fn spawn_capture_worker(
                         } else {
                             st.ai_gesture_live_status =
                                 format!("{} ｜ 手指關節: 等待手部進入畫面...", elbow_str);
+                        }
+
+                        if let Some(fe) = latest_face_expr.as_ref() {
+                            let face_summary = format!(
+                                "{} (左眼:{:.2} 右眼:{:.2} 張嘴:{:.2} 微笑:{:.2} 挑眉:{:.2})",
+                                fe.expression_name,
+                                fe.left_eye_open,
+                                fe.right_eye_open,
+                                fe.mouth_open,
+                                fe.smile_ratio,
+                                fe.brow_raise
+                            );
+                            st.ai_gesture_live_status =
+                                format!("{} ｜ 表情: {}", st.ai_gesture_live_status, face_summary);
+                            let is_expressive = fe.expression_name != "😐 自然神情";
+                            if is_expressive
+                                && (fe.expression_name != last_logged_face_expr
+                                    || last_face_log_at.elapsed() >= Duration::from_millis(1800))
+                            {
+                                last_logged_face_expr = fe.expression_name.to_string();
+                                last_face_log_at = Instant::now();
+                                push_ai_log(&mut st, format!("【臉部表情】{}", face_summary));
+                            }
                         }
                     }
                     ctx.request_repaint();
