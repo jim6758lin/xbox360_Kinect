@@ -10,7 +10,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use kinect_tilt::ai_vision::AiVisionEngine;
+use kinect_tilt::ai_vision::{AiVisionEngine, HandAnalysis, compute_elbow_angles_deg};
 use kinect_tilt::autostart::{is_autostart_enabled, set_autostart_enabled};
 use kinect_tilt::effects::{
     EffectSettings, EffectsProcessor, PrivacyMode, StyleFilter, VirtualBgMode,
@@ -29,6 +29,7 @@ use kinect_tilt::vcam::{VirtualCameraSession, registered_vcam_dll_path};
 use kinect_tilt::webcam::{StandardWebcam, WebcamDeviceInfo, list_system_webcams};
 use kinect_vcam_ipc::VCAM_FRIENDLY_NAME;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -199,6 +200,19 @@ struct SharedState {
     frame_rgba: Vec<u8>,
     frame_seq: u64,
     fps: f32,
+    started_at: Instant,
+    ai_gesture_live_status: String,
+    ai_gesture_logs: VecDeque<String>,
+}
+
+/// 寫入一筆帶有時間戳記的 ONNX Runtime 手勢／關節偵測 LOG（最多保留 80 筆）
+fn push_ai_log(st: &mut SharedState, msg: String) {
+    let secs = st.started_at.elapsed().as_secs();
+    let entry = format!("[{:02}:{:02}] {}", secs / 60, secs % 60, msg);
+    if st.ai_gesture_logs.len() >= 80 {
+        st.ai_gesture_logs.pop_front();
+    }
+    st.ai_gesture_logs.push_back(entry);
 }
 
 impl Default for SharedState {
@@ -225,6 +239,9 @@ impl Default for SharedState {
             frame_rgba: Vec::new(),
             frame_seq: 0,
             fps: 0.0,
+            started_at: Instant::now(),
+            ai_gesture_live_status: "等待偵測骨架與手部關節...".to_string(),
+            ai_gesture_logs: VecDeque::with_capacity(80),
         }
     }
 }
@@ -407,6 +424,7 @@ fn update_skeleton_tracking_and_triggers(
         hand_span_m,
     };
 
+    let (left_elbow_deg, right_elbow_deg) = compute_elbow_angles_deg(skel);
     let triggered = recognizer.update(skel, gestures);
     for (g_name, action) in triggered {
         match action {
@@ -447,6 +465,17 @@ fn update_skeleton_tracking_and_triggers(
         }
         if let Ok(mut st) = shared.lock() {
             st.last_gesture_event = format!("已觸發「{}」→ {}", g_name, action.label());
+            push_ai_log(
+                &mut st,
+                format!(
+                    "【身體手勢】{} → {} ｜ 左肘:{:.0}° 右肘:{:.0}° 雙手距:{:.2}m",
+                    g_name,
+                    action.label(),
+                    left_elbow_deg,
+                    right_elbow_deg,
+                    hand_span_m
+                ),
+            );
         }
         ctx.request_repaint();
     }
@@ -527,9 +556,13 @@ fn spawn_capture_worker(
             start_vcam_session(&mut vcam, &shared, &ctx);
         }
 
-        // 追蹤最新一幀投影至彩色影像像素的骨架關節座標（供長劍追蹤、投籃互動與落雷定位）
+        // 追蹤最新一幀投影至彩色影像像素的骨架關節座標（供長劍追蹤、投籃互動、手指關節 LOG 與落雷定位）
         let mut skeleton_overlay = SkeletonOverlayInput::default();
         let mut latest_head_x: f32 = 320.0;
+        let mut latest_elbow_angles: Option<(f32, f32)> = None;
+        let mut latest_hand_analysis: Option<HandAnalysis> = None;
+        let mut last_logged_finger_gesture = String::new();
+        let mut last_finger_log_at = Instant::now() - Duration::from_secs(10);
 
         loop {
             let cmd = if active_capture.is_some() {
@@ -831,6 +864,7 @@ fn spawn_capture_worker(
                             let mirror = mirror_flag.load(Ordering::Relaxed);
                             latest_ai_skeleton = ai_engine.estimate_skeleton(&local_rgba, mirror);
                             if let Some(skel) = latest_ai_skeleton.as_ref() {
+                                latest_elbow_angles = Some(compute_elbow_angles_deg(skel));
                                 update_skeleton_tracking_and_triggers(
                                     skel,
                                     mirror,
@@ -845,15 +879,32 @@ fn spawn_capture_worker(
                                     &mut skeleton_overlay,
                                 );
                             } else {
+                                latest_elbow_angles = None;
                                 skeleton_overlay = SkeletonOverlayInput::default();
                             }
                         } else {
                             latest_ai_skeleton = None;
+                            latest_elbow_angles = None;
                             skeleton_overlay = SkeletonOverlayInput::default();
                         }
                     }
 
+                    // 每 2 幀對右手（若無則左手）執行 21 點手部／手指關節角度與指尖距離 ONNX 分析
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
+                    if ai_engine.has_hand_landmarks() && frame_seq_counter % 2 == 0 {
+                        let roi_hand = skeleton_overlay
+                            .right_hand_px
+                            .map(|h| (h, skeleton_overlay.right_elbow_px))
+                            .or_else(|| skeleton_overlay.left_hand_px.map(|h| (h, None)));
+                        latest_hand_analysis = roi_hand.and_then(|(h_px, e_px)| {
+                            ai_engine.analyze_hand_roi(&local_rgba, h_px, e_px)
+                        });
+                    } else if skeleton_overlay.right_hand_px.is_none()
+                        && skeleton_overlay.left_hand_px.is_none()
+                    {
+                        latest_hand_analysis = None;
+                    }
+
                     processor.process_in_place(&mut local_rgba, &effects, frame_seq_counter);
                     particles.update_and_render(
                         &mut local_rgba,
@@ -887,6 +938,41 @@ fn spawn_capture_worker(
                         if let Some(fps) = current_fps {
                             st.fps = fps;
                         }
+
+                        // 更新即時骨架／手指關節遙測列與 LOG 紀錄
+                        let elbow_str = match latest_elbow_angles {
+                            Some((le, re)) => {
+                                format!("左肘:{:.0}° 右肘:{:.0}° 雙手距:{:.2}m", le, re, skeleton_overlay.hand_span_m)
+                            }
+                            None => "身體骨架: 未偵測".to_string(),
+                        };
+                        if let Some(ha) = latest_hand_analysis.as_ref() {
+                            let a = &ha.finger_angles_deg;
+                            let r = &ha.tip_to_wrist_ratio;
+                            let p = &ha.tip_to_wrist_px;
+                            let status = format!(
+                                "{} ({:.0}%) ｜ {} ｜ 彎曲角(拇/食/中/無/小): {:.0}°/{:.0}°/{:.0}°/{:.0}°/{:.0}° ｜ 指尖→腕距: {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px)",
+                                ha.gesture_name,
+                                ha.confidence * 100.0,
+                                elbow_str,
+                                a[0], a[1], a[2], a[3], a[4],
+                                r[0], p[0], r[1], p[1], r[2], p[2], r[3], p[3], r[4], p[4]
+                            );
+                            st.ai_gesture_live_status = status.clone();
+
+                            let is_named = ha.gesture_name != "🖐️ 偵測到手部關節";
+                            if is_named
+                                && (ha.gesture_name != last_logged_finger_gesture
+                                    || last_finger_log_at.elapsed() >= Duration::from_secs(2))
+                            {
+                                last_logged_finger_gesture = ha.gesture_name.to_string();
+                                last_finger_log_at = Instant::now();
+                                push_ai_log(&mut st, format!("【手指手勢】{}", status));
+                            }
+                        } else {
+                            st.ai_gesture_live_status =
+                                format!("{} ｜ 手指關節: 等待手部進入畫面...", elbow_str);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -907,6 +993,7 @@ fn spawn_capture_worker(
                 // 1. 處理手勢與自訂姿勢識別，並更新右手/頭部螢幕投影座標
                 if let Some(skel) = skel_opt.as_ref() {
                     let mirror = mirror_flag.load(Ordering::Relaxed);
+                    latest_elbow_angles = Some(compute_elbow_angles_deg(skel));
                     update_skeleton_tracking_and_triggers(
                         skel,
                         mirror,
@@ -921,6 +1008,7 @@ fn spawn_capture_worker(
                         &mut skeleton_overlay,
                     );
                 } else {
+                    latest_elbow_angles = None;
                     skeleton_overlay = SkeletonOverlayInput::default();
                 }
 
@@ -1493,8 +1581,14 @@ impl KinectTiltApp {
         });
     }
 
-    /// 繪製左側 640x480 即時畫面預覽區域與構圖輔助線
-    fn ui_preview_panel(&mut self, ui: &mut egui::Ui, conn: &ConnectionState) {
+    /// 繪製左側 640x480 即時畫面預覽區域、構圖輔助線與下方 ONNX Runtime 手勢／關節 LOG 面板
+    fn ui_preview_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        conn: &ConnectionState,
+        ai_live_status: &str,
+        ai_logs: &VecDeque<String>,
+    ) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 let title = if self.config.effects.privacy_mode == PrivacyMode::Normal {
@@ -1524,9 +1618,11 @@ impl KinectTiltApp {
             ui.add_space(4.0);
 
             let avail = ui.available_size();
+            let log_panel_h = 175.0_f32;
+            let preview_avail_h = (avail.y - log_panel_h - 10.0).max(150.0);
             let aspect = COLOR_WIDTH as f32 / COLOR_HEIGHT as f32;
-            let (draw_w, draw_h) = if avail.x / avail.y > aspect {
-                (avail.y * aspect, avail.y)
+            let (draw_w, draw_h) = if avail.x / preview_avail_h > aspect {
+                (preview_avail_h * aspect, preview_avail_h)
             } else {
                 (avail.x, avail.x / aspect)
             };
@@ -1609,6 +1705,64 @@ impl KinectTiltApp {
                 egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(55, 65, 81)),
                 egui::StrokeKind::Inside,
             );
+
+            ui.add_space(6.0);
+
+            // 即時畫面下方：ONNX Runtime 骨架／手指關節角度／指尖距離即時辨識 LOG 面板
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(13, 17, 23))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 54, 61)))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(
+                            egui::RichText::new("🤖 ONNX Runtime 骨架／手指關節與手勢即時 LOG")
+                                .size(12.5)
+                                .color(egui::Color32::from_rgb(125, 211, 252)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("清除 LOG").clicked() {
+                                if let Ok(mut st) = self.shared.lock() {
+                                    st.ai_gesture_logs.clear();
+                                }
+                            }
+                        });
+                    });
+
+                    ui.label(
+                        egui::RichText::new(ai_live_status)
+                            .monospace()
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(52, 211, 153)),
+                    );
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("ai_gesture_log_scroll")
+                        .max_height(105.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if ai_logs.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "尚未觸發符合的手勢（試著比讚 👍、剪刀手 ✌️、OK 👌、握拳 ✊、張開手掌 🖐️、舉手或碰頭）",
+                                    )
+                                    .size(11.0)
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                                );
+                            } else {
+                                for line in ai_logs {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(226, 232, 240)),
+                                    );
+                                }
+                            }
+                        });
+                });
         });
     }
 
@@ -2850,6 +3004,8 @@ impl eframe::App for KinectTiltApp {
             cooldown_remaining,
             fps,
             last_msg,
+            ai_live_status,
+            ai_logs,
         ) = {
             if let Ok(mut st) = self.shared.lock() {
                 let cd = st
@@ -2876,6 +3032,8 @@ impl eframe::App for KinectTiltApp {
                     cd,
                     st.fps,
                     st.last_message.clone(),
+                    st.ai_gesture_live_status.clone(),
+                    st.ai_gesture_logs.clone(),
                 )
             } else {
                 (
@@ -2897,6 +3055,8 @@ impl eframe::App for KinectTiltApp {
                     0.0,
                     0.0,
                     String::new(),
+                    String::new(),
+                    VecDeque::new(),
                 )
             }
         };
@@ -3010,7 +3170,7 @@ impl eframe::App for KinectTiltApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                self.ui_preview_panel(ui, &conn);
+                self.ui_preview_panel(ui, &conn, &ai_live_status, &ai_logs);
             });
     }
 

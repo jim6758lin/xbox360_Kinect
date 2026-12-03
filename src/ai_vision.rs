@@ -20,7 +20,25 @@ const SELFIE_W: usize = 256;
 const SELFIE_H: usize = 256;
 const POSE_W: usize = 192;
 const POSE_H: usize = 192;
+const HAND_W: usize = 224;
+const HAND_H: usize = 224;
 const KINECT_FOCAL_PX: f32 = 531.15;
+
+/// 21 點手部骨架分析結果（含 5 指關節彎曲角度、指尖到手腕距離與辨識手勢）
+#[derive(Debug, Clone)]
+pub struct HandAnalysis {
+    pub confidence: f32,
+    /// 拇指、食指、中指、無名指、小指關節彎曲角度（度，180°=伸直，越小越彎曲）
+    pub finger_angles_deg: [f32; 5],
+    /// 各指尖到手腕 (0) 的距離相對於掌心基準 (0->9) 的比值
+    pub tip_to_wrist_ratio: [f32; 5],
+    /// 各指尖到手腕 (0) 的畫面像素距離
+    pub tip_to_wrist_px: [f32; 5],
+    /// 拇指指尖 (4) 與食指指尖 (8) 相對掌心基準的距離比
+    pub thumb_index_gap_ratio: f32,
+    /// 判斷出的靜態手指手勢名稱
+    pub gesture_name: &'static str,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SegModelKind {
@@ -34,8 +52,10 @@ pub struct AiVisionEngine {
     seg_session: Option<Session>,
     seg_kind: Option<SegModelKind>,
     pose_session: Option<Session>,
+    hand_session: Option<Session>,
     seg_input_buf: Vec<f32>,
     pose_input_buf: Vec<u8>,
+    hand_input_buf: Vec<f32>,
     seg_small_mask: Vec<f32>,
 }
 
@@ -55,6 +75,7 @@ impl AiVisionEngine {
             .as_ref()
             .map(|d| d.join("selfie_segmentation.onnx"));
         let pose_path = model_dir.as_ref().map(|d| d.join("movenet_lightning.onnx"));
+        let hand_path = model_dir.as_ref().map(|d| d.join("hand_landmark.onnx"));
 
         let mut seg_kind = None;
         let seg_session = env.as_ref().and_then(|e| {
@@ -77,6 +98,10 @@ impl AiVisionEngine {
             let p = pose_path.as_deref().filter(|p| p.exists())?;
             build_session(e, p)
         });
+        let hand_session = env.as_ref().and_then(|e| {
+            let p = hand_path.as_deref().filter(|p| p.exists())?;
+            build_session(e, p)
+        });
 
         let (seg_w, seg_h) = match seg_kind {
             Some(SegModelKind::ModNet) => (MODNET_W, MODNET_H),
@@ -88,8 +113,10 @@ impl AiVisionEngine {
             seg_session,
             seg_kind,
             pose_session,
+            hand_session,
             seg_input_buf: vec![0.0f32; 3 * seg_h * seg_w],
             pose_input_buf: vec![0u8; POSE_H * POSE_W * 4],
+            hand_input_buf: vec![0.0f32; HAND_H * HAND_W * 3],
             seg_small_mask: vec![0.0f32; seg_h * seg_w],
         }
     }
@@ -111,6 +138,11 @@ impl AiVisionEngine {
     /// 是否已成功載入 AI 骨架偵測模型
     pub fn has_pose(&self) -> bool {
         self.pose_session.is_some()
+    }
+
+    /// 是否已成功載入 21 點手部／手指關節偵測模型
+    pub fn has_hand_landmarks(&self) -> bool {
+        self.hand_session.is_some()
     }
 
     /// 執行 AI 人像去背推論，輸出 640×480 前景遮罩（0 = 背景, 255 = 人物）
@@ -326,6 +358,220 @@ impl AiVisionEngine {
             hand_right: to_vec4(wr.0, wr.1),
         })
     }
+
+    /// 針對手腕／手掌周圍 ROI 執行 21 點手部關鍵點推論，計算手指關節彎曲角度與指尖到手腕距離
+    pub fn analyze_hand_roi(
+        &mut self,
+        rgba: &[u8],
+        hand_px: (f32, f32),
+        elbow_px: Option<(f32, f32)>,
+    ) -> Option<HandAnalysis> {
+        let session = self.hand_session.as_mut()?;
+        if rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
+            return None;
+        }
+
+        // 依前臂指向將裁切中心往指尖方向微調，包覆整個手掌與五指
+        let (cx, cy) = if let Some((ex, ey)) = elbow_px {
+            let dx = hand_px.0 - ex;
+            let dy = hand_px.1 - ey;
+            (hand_px.0 + dx * 0.30, hand_px.1 + dy * 0.30)
+        } else {
+            (hand_px.0, hand_px.1 - 18.0)
+        };
+        let box_size = 176.0_f32;
+        let half = box_size * 0.5;
+        let x0 = (cx - half).clamp(0.0, VCAM_WIDTH as f32 - box_size);
+        let y0 = (cy - half).clamp(0.0, VCAM_HEIGHT as f32 - box_size);
+
+        // 雙線性縮放至 224x224 NHWC Float32 [0.0..=1.0]
+        for dy in 0..HAND_H {
+            let sy_f = y0 + (dy as f32 + 0.5) * (box_size / HAND_H as f32) - 0.5;
+            let sy0 = (sy_f.floor().max(0.0) as usize).min(VCAM_HEIGHT - 1);
+            let sy1 = (sy0 + 1).min(VCAM_HEIGHT - 1);
+            let fy = (sy_f - sy0 as f32).clamp(0.0, 1.0);
+            for dx in 0..HAND_W {
+                let sx_f = x0 + (dx as f32 + 0.5) * (box_size / HAND_W as f32) - 0.5;
+                let sx0 = (sx_f.floor().max(0.0) as usize).min(VCAM_WIDTH - 1);
+                let sx1 = (sx0 + 1).min(VCAM_WIDTH - 1);
+                let fx = (sx_f - sx0 as f32).clamp(0.0, 1.0);
+
+                let i00 = (sy0 * VCAM_WIDTH + sx0) * 4;
+                let i10 = (sy0 * VCAM_WIDTH + sx1) * 4;
+                let i01 = (sy1 * VCAM_WIDTH + sx0) * 4;
+                let i11 = (sy1 * VCAM_WIDTH + sx1) * 4;
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let base = (dy * HAND_W + dx) * 3;
+                for c in 0..3 {
+                    let v = rgba[i00 + c] as f32 * w00
+                        + rgba[i10 + c] as f32 * w10
+                        + rgba[i01 + c] as f32 * w01
+                        + rgba[i11 + c] as f32 * w11;
+                    self.hand_input_buf[base + c] = v * (1.0 / 255.0);
+                }
+            }
+        }
+
+        let input_tensor =
+            Tensor::from_array(([1usize, HAND_H, HAND_W, 3], self.hand_input_buf.clone())).ok()?;
+        let outputs = session.run(ort::inputs![input_tensor]).ok()?;
+        let (_, lm_raw) = outputs[0].try_extract_tensor::<f32>().ok()?;
+        let (_, conf_raw) = outputs[1].try_extract_tensor::<f32>().ok()?;
+        if lm_raw.len() < 21 * 3 || conf_raw.is_empty() {
+            return None;
+        }
+        let confidence = conf_raw[0];
+        if confidence < 0.45 {
+            return None;
+        }
+
+        let pt = |idx: usize| -> [f32; 3] {
+            let b = idx * 3;
+            [lm_raw[b], lm_raw[b + 1], lm_raw[b + 2]]
+        };
+        let wrist = pt(0);
+        let mid_mcp = pt(9);
+        let palm_len = dist3(wrist, mid_mcp).max(12.0);
+        let px_scale = box_size / HAND_W as f32;
+
+        // 計算五指關節彎曲角度（180° = 伸直，越小代表指節越彎曲）
+        let finger_angles_deg = [
+            joint_angle_deg(pt(1), pt(2), pt(3)).min(joint_angle_deg(pt(2), pt(3), pt(4))),
+            joint_angle_deg(pt(5), pt(6), pt(7)).min(joint_angle_deg(pt(6), pt(7), pt(8))),
+            joint_angle_deg(pt(9), pt(10), pt(11)).min(joint_angle_deg(pt(10), pt(11), pt(12))),
+            joint_angle_deg(pt(13), pt(14), pt(15)).min(joint_angle_deg(pt(14), pt(15), pt(16))),
+            joint_angle_deg(pt(17), pt(18), pt(19)).min(joint_angle_deg(pt(18), pt(19), pt(20))),
+        ];
+
+        // 計算五指指尖 (4, 8, 12, 16, 20) 到手腕 (0) 的正規化距離與畫面像素距離
+        let tip_indices = [4usize, 8, 12, 16, 20];
+        let mut tip_to_wrist_ratio = [0.0f32; 5];
+        let mut tip_to_wrist_px = [0.0f32; 5];
+        for (i, &tip_idx) in tip_indices.iter().enumerate() {
+            let d = dist3(pt(tip_idx), wrist);
+            tip_to_wrist_ratio[i] = d / palm_len;
+            tip_to_wrist_px[i] = d * px_scale;
+        }
+
+        let thumb_index_gap_ratio = dist3(pt(4), pt(8)) / palm_len;
+        let thumb_tip = pt(4);
+        let thumb_mcp = pt(2);
+        let thumb_up = thumb_tip[1] < thumb_mcp[1] - 12.0 && thumb_tip[1] < pt(5)[1];
+        let thumb_down = thumb_tip[1] > thumb_mcp[1] + 12.0 && thumb_tip[1] > pt(17)[1];
+
+        let gesture_name = classify_finger_gesture(
+            &finger_angles_deg,
+            &tip_to_wrist_ratio,
+            thumb_index_gap_ratio,
+            thumb_up,
+            thumb_down,
+        );
+
+        Some(HandAnalysis {
+            confidence,
+            finger_angles_deg,
+            tip_to_wrist_ratio,
+            tip_to_wrist_px,
+            thumb_index_gap_ratio,
+            gesture_name,
+        })
+    }
+}
+
+/// 計算雙手手肘關節彎曲角度（度，180° = 手臂打直）
+pub fn compute_elbow_angles_deg(skel: &SkeletonSnapshot) -> (f32, f32) {
+    let left = joint_angle_deg(
+        [skel.shoulder_left.x, skel.shoulder_left.y, skel.shoulder_left.z],
+        [skel.elbow_left.x, skel.elbow_left.y, skel.elbow_left.z],
+        [skel.hand_left.x, skel.hand_left.y, skel.hand_left.z],
+    );
+    let right = joint_angle_deg(
+        [skel.shoulder_right.x, skel.shoulder_right.y, skel.shoulder_right.z],
+        [skel.elbow_right.x, skel.elbow_right.y, skel.elbow_right.z],
+        [skel.hand_right.x, skel.hand_right.y, skel.hand_right.z],
+    );
+    (left, right)
+}
+
+#[inline]
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// 計算三點構成的關節夾角（度，0°~180°）
+fn joint_angle_deg(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    let ux = a[0] - b[0];
+    let uy = a[1] - b[1];
+    let uz = a[2] - b[2];
+    let vx = c[0] - b[0];
+    let vy = c[1] - b[1];
+    let vz = c[2] - b[2];
+    let u_len = (ux * ux + uy * uy + uz * uz).sqrt().max(1e-5);
+    let v_len = (vx * vx + vy * vy + vz * vz).sqrt().max(1e-5);
+    let cos_t = ((ux * vx + uy * vy + uz * vz) / (u_len * v_len)).clamp(-1.0, 1.0);
+    cos_t.acos().to_degrees()
+}
+
+/// 依據 5 指關節彎曲角與指尖到手腕距離判斷靜態手勢
+fn classify_finger_gesture(
+    angles: &[f32; 5],
+    ratios: &[f32; 5],
+    thumb_index_gap: f32,
+    thumb_up: bool,
+    thumb_down: bool,
+) -> &'static str {
+    let thumb_ext = angles[0] > 132.0 && ratios[0] > 1.05;
+    let index_ext = angles[1] > 135.0 && ratios[1] > 1.45;
+    let middle_ext = angles[2] > 135.0 && ratios[2] > 1.45;
+    let ring_ext = angles[3] > 135.0 && ratios[3] > 1.38;
+    let pinky_ext = angles[4] > 130.0 && ratios[4] > 1.22;
+
+    if thumb_index_gap < 0.44 && middle_ext && ring_ext && pinky_ext {
+        return "👌 OK 手勢";
+    }
+    if thumb_ext && !index_ext && !middle_ext && !ring_ext && !pinky_ext {
+        if thumb_up {
+            return "👍 比讚 (Thumbs Up)";
+        }
+        if thumb_down {
+            return "👎 倒讚 (Thumbs Down)";
+        }
+    }
+    if !thumb_ext && !index_ext && !middle_ext && !ring_ext && !pinky_ext {
+        return "✊ 握拳 (Fist)";
+    }
+    if thumb_ext && index_ext && middle_ext && ring_ext && pinky_ext {
+        return "🖐️ 張開手掌 (5)";
+    }
+    if index_ext && middle_ext && !ring_ext && !pinky_ext && !thumb_ext {
+        return "✌️ 剪刀手 / 勝利 (2)";
+    }
+    if index_ext && !middle_ext && !ring_ext && !pinky_ext && !thumb_ext {
+        return "☝️ 食指比 1";
+    }
+    if thumb_ext && index_ext && !middle_ext && !ring_ext && pinky_ext {
+        return "🤟 愛你 (ILY)";
+    }
+    if !thumb_ext && index_ext && !middle_ext && !ring_ext && pinky_ext {
+        return "🤘 搖滾 (Rock)";
+    }
+    if thumb_ext && !index_ext && !middle_ext && !ring_ext && pinky_ext {
+        return "🤙 打電話 (6)";
+    }
+    if index_ext && middle_ext && ring_ext && !pinky_ext {
+        return "3️⃣ 數字 3";
+    }
+    if index_ext && middle_ext && ring_ext && pinky_ext && !thumb_ext {
+        return "4️⃣ 數字 4";
+    }
+    "🖐️ 偵測到手部關節"
 }
 
 /// 建立單一 ONNX Runtime Session（使用 2 個推論執行緒）
@@ -366,10 +612,15 @@ mod tests {
             return;
         }
         println!("Active segmentation model: {}", engine.seg_model_label());
+        if let Some(hs) = &engine.hand_session {
+            println!("HAND inputs: {:?}", hs.inputs());
+            println!("HAND outputs: {:?}", hs.outputs());
+        }
         let rgba = vec![128u8; VCAM_WIDTH * VCAM_HEIGHT * 4];
         let mut mask = Vec::new();
         assert!(engine.segment_foreground(&rgba, &mut mask));
         assert_eq!(mask.len(), VCAM_WIDTH * VCAM_HEIGHT);
         let _ = engine.estimate_skeleton(&rgba, true);
+        let _ = engine.analyze_hand_roi(&rgba, (320.0, 240.0), Some((320.0, 340.0)));
     }
 }
