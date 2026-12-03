@@ -60,6 +60,7 @@ const HK_SHOW_HIDE: i32 = 5;   // Ctrl + Alt + H
 pub enum TrayAction {
     ToggleWindow,
     ToggleAwayMask,
+    ToggleMirror,
     ToggleVirtualCam,
     TiltDelta(i32),
     TiltZero,

@@ -496,6 +496,9 @@ fn update_skeleton_tracking_and_triggers(
             GestureAction::ToggleAwayMask => {
                 let _ = ui_action_tx.send(TrayAction::ToggleAwayMask);
             }
+            GestureAction::ToggleMirror => {
+                let _ = ui_action_tx.send(TrayAction::ToggleMirror);
+            }
             GestureAction::NextStyleFilter => {
                 let all = StyleFilter::all_with_labels();
                 let cur_idx = all
@@ -1523,6 +1526,12 @@ impl KinectTiltApp {
                 }
                 TrayAction::ToggleAwayMask => {
                     self.toggle_away_mask();
+                }
+                TrayAction::ToggleMirror => {
+                    self.config.mirror_horizontal = !self.config.mirror_horizontal;
+                    self.mirror_flag
+                        .store(self.config.mirror_horizontal, Ordering::Relaxed);
+                    save_config(&self.config);
                 }
                 TrayAction::ToggleVirtualCam => {
                     if *vcam_state == VCamState::Running {
@@ -2661,7 +2670,26 @@ impl KinectTiltApp {
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
-                ui.strong(egui::RichText::new("隱私遮罩與暫離模式 (快捷鍵 M)").size(14.5));
+                ui.strong(egui::RichText::new("隱私遮罩與畫面翻轉 (快捷鍵 M)").size(14.5));
+                ui.add_space(4.0);
+
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::Button::new(if self.config.mirror_horizontal {
+                            "↔ 視訊水平相反：已開啟（鏡像）"
+                        } else {
+                            "↔ 視訊水平相反：未開啟（正常方向）"
+                        })
+                        .selected(self.config.mirror_horizontal),
+                    )
+                    .clicked()
+                {
+                    self.config.mirror_horizontal = !self.config.mirror_horizontal;
+                    self.mirror_flag
+                        .store(self.config.mirror_horizontal, Ordering::Relaxed);
+                    save_config(&self.config);
+                }
                 ui.add_space(4.0);
 
                 let btn_w = (ui.available_width() - 10.0) * 0.5;

@@ -72,6 +72,7 @@ pub enum GestureAction {
     SpaceKey,
     ToggleAwayMask,
     NextStyleFilter,
+    ToggleMirror,
     CustomSystemEvent(u32),
 }
 
@@ -101,6 +102,7 @@ impl GestureAction {
             (GestureAction::SpaceKey, "系統：空白鍵 (簡報/暫停)"),
             (GestureAction::ToggleAwayMask, "鏡頭：切換暫離遮罩"),
             (GestureAction::NextStyleFilter, "鏡頭：切換下一個濾鏡"),
+            (GestureAction::ToggleMirror, "鏡頭：切換視訊水平相反 (鏡像)"),
         ]
     }
 
@@ -2064,24 +2066,31 @@ fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime
         return;
     }
 
-    let t = age * 11.5;
+    let t = age * 13.5;
     if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
-        // 透過稀疏向下/斜向採樣前景遮罩，在人物頭部與肩膀外側形成加倍高度的向上竄升火焰輪廓
+        // 透過多層向上／斜向採樣前景遮罩，在人物頭部與肩膀外側形成高達 120px 的誇張爆燃火焰鬥氣
         const OFFSETS: &[(i32, i32, f32)] = &[
-            (0, 5, 1.0),
-            (0, 11, 0.94),
-            (0, 18, 0.84),
-            (0, 26, 0.72),
-            (0, 35, 0.56),
-            (0, 44, 0.40),
-            (-6, 8, 0.85),
-            (6, 8, 0.85),
-            (-12, 18, 0.68),
-            (12, 18, 0.68),
-            (-16, 30, 0.50),
-            (16, 30, 0.50),
-            (-10, 40, 0.36),
-            (10, 40, 0.36),
+            (0, 6, 1.00),
+            (0, 14, 0.96),
+            (0, 24, 0.90),
+            (0, 36, 0.84),
+            (0, 50, 0.76),
+            (0, 66, 0.66),
+            (0, 84, 0.54),
+            (0, 102, 0.42),
+            (0, 120, 0.30),
+            (-8, 12, 0.90),
+            (8, 12, 0.90),
+            (-16, 26, 0.78),
+            (16, 26, 0.78),
+            (-24, 44, 0.64),
+            (24, 44, 0.64),
+            (-32, 68, 0.48),
+            (32, 68, 0.48),
+            (-20, 92, 0.36),
+            (20, 92, 0.36),
+            (-36, 108, 0.26),
+            (36, 108, 0.26),
         ];
 
         for y in 0..VCAM_HEIGHT {
@@ -2107,51 +2116,55 @@ fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime
                     continue;
                 }
 
-                // 動態上升火舌波形擾動
+                // 動態上升火舌波形擾動（多頻率尖銳火舌＋向上竄升氣流）
                 let xf = x as f32;
                 let yf = y as f32;
-                let w1 = (xf * 0.085 + yf * 0.055 + t).sin() * 0.5 + 0.5;
-                let w2 = (xf * 0.19 - yf * 0.12 + t * 1.45).cos() * 0.5 + 0.5;
-                let flame = (max_prox * (0.48 + 0.82 * w1 * w2) * master).clamp(0.0, 1.0);
+                let w1 = (xf * 0.075 + yf * 0.048 + t).sin() * 0.5 + 0.5;
+                let w2 = (xf * 0.16 - yf * 0.11 + t * 1.55).cos() * 0.5 + 0.5;
+                let w3 = ((xf * 0.28 + yf * 0.07 + t * 2.1).sin() * 0.5 + 0.5).powf(1.5);
+                let flame =
+                    (max_prox * (0.55 + 0.95 * (w1 * 0.55 + w2 * 0.45) + 0.35 * w3) * master)
+                        .clamp(0.0, 1.0);
                 if flame <= 0.03 {
                     continue;
                 }
 
-                // 由外紅橘 → 中金橘 → 內白黃核心漸層
-                let (fr, fg, fb) = if flame > 0.72 {
-                    (255.0, 240.0, 155.0)
-                } else if flame > 0.38 {
-                    (255.0, 145.0, 22.0)
+                // 由外深紅橘 → 中金橘 → 內熾白金核心漸層
+                let (fr, fg, fb) = if flame > 0.68 {
+                    (255.0, 246.0, 175.0)
+                } else if flame > 0.34 {
+                    (255.0, 152.0, 20.0)
                 } else {
-                    (228.0, 46.0, 8.0)
+                    (238.0, 42.0, 6.0)
                 };
 
                 let idx = (row_off + x) * 4;
-                rgba[idx] = (rgba[idx] as f32 + fr * flame * 0.95).min(255.0) as u8;
-                rgba[idx + 1] = (rgba[idx + 1] as f32 + fg * flame * 0.90).min(255.0) as u8;
-                rgba[idx + 2] = (rgba[idx + 2] as f32 + fb * flame * 0.80).min(255.0) as u8;
+                rgba[idx] = (rgba[idx] as f32 + fr * flame * 1.05).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + fg * flame * 0.95).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 + fb * flame * 0.85).min(255.0) as u8;
                 rgba[idx + 3] = 255;
             }
         }
     } else {
-        // 無去背遮罩時的備援鬥氣效果（於畫面中上方形成向上燃燒的半橢圓火焰光環）
+        // 無去背遮罩時的備援鬥氣效果（全高向上竄升的誇張火焰氣柱光環）
         let cx = VCAM_WIDTH as f32 * 0.5;
-        let cy = VCAM_HEIGHT as f32 * 0.62;
-        for y in 40..VCAM_HEIGHT {
-            for x in 80..(VCAM_WIDTH - 80) {
-                let nx = (x as f32 - cx) / 150.0;
-                let ny = (y as f32 - cy) / 180.0;
+        let cy = VCAM_HEIGHT as f32 * 0.66;
+        for y in 0..VCAM_HEIGHT {
+            for x in 40..(VCAM_WIDTH - 40) {
+                let nx = (x as f32 - cx) / 185.0;
+                let ny = (y as f32 - cy) / 260.0;
                 let r = (nx * nx + ny * ny).sqrt();
-                if !(0.82..=1.22).contains(&r) {
+                if !(0.68..=1.32).contains(&r) {
                     continue;
                 }
-                let band = (1.0 - ((r - 1.0).abs() / 0.20)).clamp(0.0, 1.0);
-                let w1 = (x as f32 * 0.09 + y as f32 * 0.08 + t).sin() * 0.5 + 0.5;
-                let flame = (band * (0.45 + 0.65 * w1) * master).clamp(0.0, 1.0);
+                let band = (1.0 - ((r - 1.0).abs() / 0.32)).clamp(0.0, 1.0);
+                let w1 = (x as f32 * 0.08 + y as f32 * 0.06 + t).sin() * 0.5 + 0.5;
+                let w2 = (x as f32 * 0.19 - y as f32 * 0.11 + t * 1.5).cos() * 0.5 + 0.5;
+                let flame = (band * (0.58 + 0.85 * w1 * w2) * master).clamp(0.0, 1.0);
                 let idx = (y * VCAM_WIDTH + x) * 4;
-                rgba[idx] = (rgba[idx] as f32 + 255.0 * flame * 0.85).min(255.0) as u8;
-                rgba[idx + 1] = (rgba[idx + 1] as f32 + 125.0 * flame * 0.80).min(255.0) as u8;
-                rgba[idx + 2] = (rgba[idx + 2] as f32 + 20.0 * flame * 0.70).min(255.0) as u8;
+                rgba[idx] = (rgba[idx] as f32 + 255.0 * flame * 0.95).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + 145.0 * flame * 0.88).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 + 24.0 * flame * 0.78).min(255.0) as u8;
             }
         }
     }
