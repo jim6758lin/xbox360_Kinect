@@ -120,6 +120,8 @@ impl FullBodyAvatarKind {
 pub enum OutfitOverlayKind {
     #[default]
     None,
+    MaleOutfit,
+    FemaleOutfit,
     BusinessSuit,
     AngelWings,
     HeroCape,
@@ -130,6 +132,8 @@ impl OutfitOverlayKind {
     pub fn all_with_labels() -> &'static [(OutfitOverlayKind, &'static str)] {
         &[
             (OutfitOverlayKind::None, "不穿戴服裝/配件"),
+            (OutfitOverlayKind::MaleOutfit, "🧥 男配裝（潮流連帽＋露指手套）"),
+            (OutfitOverlayKind::FemaleOutfit, "🧥 女配裝（戰術短版外套＋手套）"),
             (OutfitOverlayKind::BusinessSuit, "👔 體面開會西裝＋領帶"),
             (OutfitOverlayKind::AngelWings, "🪽 動態天使光翼"),
             (OutfitOverlayKind::HeroCape, "🦸 英雄披風＋胸章"),
@@ -362,11 +366,17 @@ impl AvatarProcessor {
                 }
             }
 
-            // 3. 套用「AR 虛擬換裝／配件」（保留真實臉部）
+            // 3. 套用「AR 虛擬換裝／配件」（保留真實臉部，使用平滑骨架即時跟隨雙臂與軀幹動作）
             if settings.outfit != OutfitOverlayKind::None {
-                let effective_pose = self.resolve_pose_with_fallback(pose);
+                let effective_pose = self.resolve_pose_with_fallback(self.smooth_pose);
                 match settings.outfit {
                     OutfitOverlayKind::None => {}
+                    OutfitOverlayKind::MaleOutfit => {
+                        draw_outfit_male_rig(rgba, &effective_pose);
+                    }
+                    OutfitOverlayKind::FemaleOutfit => {
+                        draw_outfit_female_rig(rgba, &effective_pose);
+                    }
                     OutfitOverlayKind::BusinessSuit => {
                         draw_outfit_business_suit(rgba, &effective_pose);
                     }
@@ -1319,6 +1329,384 @@ fn draw_outfit_hero_cape(rgba: &mut [u8], pose: &AvatarPoseInput, t: f32) {
     draw_filled_circle(rgba, sc.0, sc.1 + sw * 0.32, (sw * 0.16).max(12.0), [250, 204, 21], 1.0);
 }
 
+/// 繪製帶 2D 描邊的四邊形（依雙肩與腰部四頂點即時變形，隨人物傾斜或聳肩動作貼合）
+fn draw_oriented_quad(
+    rgba: &mut [u8],
+    tl: (f32, f32),
+    tr: (f32, f32),
+    br: (f32, f32),
+    bl: (f32, f32),
+    fill: [u8; 3],
+    border: [u8; 3],
+    border_px: f32,
+) {
+    let min_x = tl.0.min(tr.0).min(br.0).min(bl.0).floor().max(0.0) as usize;
+    let max_x = tl
+        .0
+        .max(tr.0)
+        .max(br.0)
+        .max(bl.0)
+        .ceil()
+        .min((VCAM_WIDTH - 1) as f32) as usize;
+    let min_y = tl.1.min(tr.1).min(br.1).min(bl.1).floor().max(0.0) as usize;
+    let max_y = tl
+        .1
+        .max(tr.1)
+        .max(br.1)
+        .max(bl.1)
+        .ceil()
+        .min((VCAM_HEIGHT - 1) as f32) as usize;
+
+    let edge_dist = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| -> f32 {
+        let vx = b.0 - a.0;
+        let vy = b.1 - a.1;
+        let len = (vx * vx + vy * vy).sqrt().max(1e-4);
+        ((p.0 - a.0) * vy - (p.1 - a.1) * vx) / len
+    };
+
+    // 判斷頂點繞行方向以統一內側正負號
+    let sign = if edge_dist(tl, tr, br) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let pt = (px as f32 + 0.5, py as f32 + 0.5);
+            let d0 = edge_dist(tl, tr, pt) * sign;
+            let d1 = edge_dist(tr, br, pt) * sign;
+            let d2 = edge_dist(br, bl, pt) * sign;
+            let d3 = edge_dist(bl, tl, pt) * sign;
+            let min_d = d0.min(d1).min(d2).min(d3);
+            if min_d >= 0.0 {
+                let col = if min_d < border_px { border } else { fill };
+                let p = (py * VCAM_WIDTH + px) * 4;
+                rgba[p] = col[0];
+                rgba[p + 1] = col[1];
+                rgba[p + 2] = col[2];
+            }
+        }
+    }
+}
+
+/// 繪製可隨手臂關節方向旋轉的漸變袖管（含暗色描邊與袖口／肘部接縫）
+#[allow(clippy::too_many_arguments)]
+fn draw_oriented_sleeve(
+    rgba: &mut [u8],
+    p0: (f32, f32),
+    p1: (f32, f32),
+    r0: f32,
+    r1: f32,
+    fill: [u8; 3],
+    cuff_fill: [u8; 3],
+    border: [u8; 3],
+    has_arm_pocket: bool,
+) {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let nx = -dy / len;
+    let ny = dx / len;
+
+    let tl = (p0.0 + nx * r0, p0.1 + ny * r0);
+    let tr = (p0.0 - nx * r0, p0.1 - ny * r0);
+    let br = (p1.0 - nx * r1, p1.1 - ny * r1);
+    let bl = (p1.0 + nx * r1, p1.1 + ny * r1);
+    draw_oriented_quad(rgba, tl, tr, br, bl, fill, border, 2.2);
+
+    // 關節圓滑銜接蓋
+    draw_filled_circle(rgba, p0.0, p0.1, r0 * 0.92, fill, 1.0);
+
+    // 腕部／袖口羅紋滾邊
+    let cuff_p = (p0.0 + dx * 0.84, p0.1 + dy * 0.84);
+    let ctl = (cuff_p.0 + nx * (r1 * 1.02), cuff_p.1 + ny * (r1 * 1.02));
+    let ctr = (cuff_p.0 - nx * (r1 * 1.02), cuff_p.1 - ny * (r1 * 1.02));
+    draw_oriented_quad(rgba, ctl, ctr, br, bl, cuff_fill, border, 1.8);
+
+    // 女配裝上臂外側戰術小口袋
+    if has_arm_pocket {
+        let pm0 = (p0.0 + dx * 0.32, p0.1 + dy * 0.32);
+        let pm1 = (p0.0 + dx * 0.68, p0.1 + dy * 0.68);
+        let p_in = r0 * 0.45;
+        let p_out = r0 * 1.12;
+        draw_oriented_quad(
+            rgba,
+            (pm0.0 + nx * p_out, pm0.1 + ny * p_out),
+            (pm0.0 + nx * p_in, pm0.1 + ny * p_in),
+            (pm1.0 + nx * p_in, pm1.1 + ny * p_in),
+            (pm1.0 + nx * p_out, pm1.1 + ny * p_out),
+            cuff_fill,
+            border,
+            1.6,
+        );
+    }
+}
+
+/// 繪製跟隨前臂方向旋轉的手套（支援半指露指手套或全指黑色戰術手套）
+fn draw_oriented_glove(
+    rgba: &mut [u8],
+    elbow: (f32, f32),
+    hand: (f32, f32),
+    size: f32,
+    fingerless: bool,
+) {
+    let dx = hand.0 - elbow.0;
+    let dy = hand.1 - elbow.1;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
+
+    let wrist = (hand.0 - ux * size * 0.45, hand.1 - uy * size * 0.45);
+    let tip = (hand.0 + ux * size * 0.65, hand.1 + uy * size * 0.65);
+    let w_half = size * 0.44;
+    let t_half = size * 0.50;
+
+    let glove_col = if fingerless {
+        [52, 56, 62]
+    } else {
+        [34, 38, 44]
+    };
+    let border = [18, 20, 24];
+
+    draw_oriented_quad(
+        rgba,
+        (wrist.0 + nx * w_half, wrist.1 + ny * w_half),
+        (wrist.0 - nx * w_half, wrist.1 - ny * w_half),
+        (tip.0 - nx * t_half, tip.1 - ny * t_half),
+        (tip.0 + nx * t_half, tip.1 + ny * t_half),
+        glove_col,
+        border,
+        1.8,
+    );
+
+    if fingerless {
+        // 半指露指手套：指尖露出膚色與關節小孔
+        let skin = [235, 195, 168];
+        let f_start = (hand.0 + ux * size * 0.25, hand.1 + uy * size * 0.25);
+        let f_end = (hand.0 + ux * size * 0.72, hand.1 + uy * size * 0.72);
+        draw_oriented_quad(
+            rgba,
+            (f_start.0 + nx * (t_half * 0.85), f_start.1 + ny * (t_half * 0.85)),
+            (f_start.0 - nx * (t_half * 0.85), f_start.1 - ny * (t_half * 0.85)),
+            (f_end.0 - nx * (t_half * 0.78), f_end.1 - ny * (t_half * 0.78)),
+            (f_end.0 + nx * (t_half * 0.78), f_end.1 + ny * (t_half * 0.78)),
+            skin,
+            border,
+            1.2,
+        );
+        draw_filled_circle(rgba, hand.0, hand.1, size * 0.14, skin, 1.0);
+    } else {
+        // 戰術手套護指節橫條
+        let guard_p = (hand.0 + ux * size * 0.12, hand.1 + uy * size * 0.12);
+        draw_filled_circle(rgba, guard_p.0, guard_p.1, size * 0.16, [68, 74, 82], 1.0);
+    }
+}
+
+/// AR 虛擬換裝：🧥 男配裝（依參考圖拆解：灰黑無袖連帽背心＋淺灰袖管＋袋鼠口袋＋露指手套）
+fn draw_outfit_male_rig(rgba: &mut [u8], pose: &AvatarPoseInput) {
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 250.0));
+    let sl = pose.shoulder_left_px.unwrap_or((390.0, 255.0));
+    let sr = pose.shoulder_right_px.unwrap_or((250.0, 255.0));
+    let el = pose.elbow_left_px.unwrap_or((410.0, 330.0));
+    let er = pose.elbow_right_px.unwrap_or((230.0, 330.0));
+    let hl = pose.hand_left_px.unwrap_or((420.0, 400.0));
+    let hr = pose.hand_right_px.unwrap_or((220.0, 400.0));
+    let sw = pose.shoulder_width_px.max(70.0);
+
+    // 計算跟隨肩膀傾斜的軀幹四頂點（支援歪頭／傾斜／聳肩）
+    let sx = sl.0 - sr.0;
+    let sy = sl.1 - sr.1;
+    let slen = (sx * sx + sy * sy).sqrt().max(1.0);
+    let tx = sx / slen;
+    let ty = sy / slen;
+    // 垂直於肩線向下的軀幹軸
+    let (dx, dy) = if -ty * 0.0 + tx >= 0.0 {
+        (-ty, tx)
+    } else {
+        (ty, -tx)
+    };
+    let (down_x, down_y) = if dy >= 0.0 { (dx, dy) } else { (-dx, -dy) };
+
+    let torso_h = sw * 1.25;
+    let waist_c = pose
+        .hip_center_px
+        .unwrap_or((sc.0 + down_x * torso_h, sc.1 + down_y * torso_h));
+    let half_top = sw * 0.56;
+    let half_bot = sw * 0.52;
+
+    let tl = (sc.0 - tx * half_top, sc.1 - ty * half_top - 10.0);
+    let tr = (sc.0 + tx * half_top, sc.1 + ty * half_top - 10.0);
+    let br = (waist_c.0 + tx * half_bot, waist_c.1 + ty * half_bot);
+    let bl = (waist_c.0 - tx * half_bot, waist_c.1 - ty * half_bot);
+
+    let border = [26, 28, 32];
+    let vest_col = [96, 102, 110];
+    let hem_col = [72, 76, 84];
+    let sleeve_col = [206, 210, 216];
+    let cuff_col = [164, 170, 178];
+
+    // 1. 先畫兩側淺灰長袖上臂與前臂（隨真實關節旋轉）
+    let arm_r0 = (sw * 0.16).max(12.0);
+    let arm_r1 = (sw * 0.13).max(10.0);
+    draw_oriented_sleeve(rgba, sl, el, arm_r0, arm_r1, sleeve_col, sleeve_col, border, false);
+    draw_oriented_sleeve(rgba, sr, er, arm_r0, arm_r1, sleeve_col, sleeve_col, border, false);
+    draw_oriented_sleeve(rgba, el, hl, arm_r1, arm_r1 * 0.82, sleeve_col, cuff_col, border, false);
+    draw_oriented_sleeve(rgba, er, hr, arm_r1, arm_r1 * 0.82, sleeve_col, cuff_col, border, false);
+
+    // 2. 無袖深灰連帽背心主體＋下擺羅紋
+    draw_oriented_quad(rgba, tl, tr, br, bl, vest_col, border, 2.4);
+    let hem_tl = (bl.0 - down_x * (torso_h * 0.11), bl.1 - down_y * (torso_h * 0.11));
+    let hem_tr = (br.0 - down_x * (torso_h * 0.11), br.1 - down_y * (torso_h * 0.11));
+    draw_oriented_quad(rgba, hem_tl, hem_tr, br, bl, hem_col, border, 2.0);
+
+    // 3. 領口淺灰連帽兜＋抽繩＋袋鼠前口袋
+    let hood_w = sw * 0.28;
+    let hood_h = sw * 0.24;
+    draw_filled_circle(rgba, sc.0, sc.1 - 6.0, hood_w, [196, 200, 206], 1.0);
+    draw_filled_circle(rgba, sc.0, sc.1 + 2.0, hood_w * 0.72, [68, 72, 80], 1.0);
+    draw_thick_segment(
+        rgba,
+        (sc.0 - sw * 0.08, sc.1 + 8.0),
+        (sc.0 - sw * 0.09, sc.1 + hood_h * 1.45),
+        2.2,
+        [232, 236, 240],
+        1.0,
+    );
+    draw_thick_segment(
+        rgba,
+        (sc.0 + sw * 0.08, sc.1 + 8.0),
+        (sc.0 + sw * 0.09, sc.1 + hood_h * 1.45),
+        2.2,
+        [232, 236, 240],
+        1.0,
+    );
+    // 袋鼠口袋
+    let pk_y0 = sc.1 + down_y * (torso_h * 0.56);
+    let pk_y1 = sc.1 + down_y * (torso_h * 0.84);
+    let pk_cx = sc.0 + down_x * (torso_h * 0.70);
+    draw_oriented_quad(
+        rgba,
+        (pk_cx - tx * (sw * 0.24), pk_y0 - ty * (sw * 0.24)),
+        (pk_cx + tx * (sw * 0.24), pk_y0 + ty * (sw * 0.24)),
+        (pk_cx + tx * (sw * 0.34), pk_y1 + ty * (sw * 0.34)),
+        (pk_cx - tx * (sw * 0.34), pk_y1 - ty * (sw * 0.34)),
+        [80, 86, 94],
+        border,
+        2.0,
+    );
+
+    // 4. 露指手套
+    let glove_sz = (sw * 0.24).clamp(18.0, 44.0);
+    draw_oriented_glove(rgba, el, hl, glove_sz, true);
+    draw_oriented_glove(rgba, er, hr, glove_sz, true);
+}
+
+/// AR 虛擬換裝：🧥 女配裝（依參考圖拆解：立領戰術短版外套＋口袋臂章袖管＋束腰內搭＋戰術手套）
+fn draw_outfit_female_rig(rgba: &mut [u8], pose: &AvatarPoseInput) {
+    let sc = pose.shoulder_center_px.unwrap_or((320.0, 250.0));
+    let sl = pose.shoulder_left_px.unwrap_or((385.0, 255.0));
+    let sr = pose.shoulder_right_px.unwrap_or((255.0, 255.0));
+    let el = pose.elbow_left_px.unwrap_or((405.0, 330.0));
+    let er = pose.elbow_right_px.unwrap_or((235.0, 330.0));
+    let hl = pose.hand_left_px.unwrap_or((415.0, 400.0));
+    let hr = pose.hand_right_px.unwrap_or((225.0, 400.0));
+    let sw = pose.shoulder_width_px.max(66.0);
+
+    let sx = sl.0 - sr.0;
+    let sy = sl.1 - sr.1;
+    let slen = (sx * sx + sy * sy).sqrt().max(1.0);
+    let tx = sx / slen;
+    let ty = sy / slen;
+    let (dx, dy) = (-ty, tx);
+    let (down_x, down_y) = if dy >= 0.0 { (dx, dy) } else { (-dx, -dy) };
+
+    let torso_h = sw * 1.25;
+    let waist_c = pose
+        .hip_center_px
+        .unwrap_or((sc.0 + down_x * torso_h, sc.1 + down_y * torso_h));
+
+    let border = [20, 22, 26];
+    let jacket_col = [56, 60, 68];
+    let sleeve_col = [64, 68, 76];
+    let cuff_col = [42, 46, 52];
+    let inner_top = [124, 130, 138];
+    let bodysuit = [34, 38, 44];
+
+    // 1. 兩側戰術袖管（上臂含口袋）＋戰術手套
+    let arm_r0 = (sw * 0.145).max(11.0);
+    let arm_r1 = (sw * 0.115).max(9.0);
+    draw_oriented_sleeve(rgba, sl, el, arm_r0, arm_r1, sleeve_col, cuff_col, border, true);
+    draw_oriented_sleeve(rgba, sr, er, arm_r0, arm_r1, sleeve_col, cuff_col, border, true);
+    draw_oriented_sleeve(rgba, el, hl, arm_r1, arm_r1 * 0.80, sleeve_col, cuff_col, border, false);
+    draw_oriented_sleeve(rgba, er, hr, arm_r1, arm_r1 * 0.80, sleeve_col, cuff_col, border, false);
+
+    // 2. 內搭灰色上衣與黑色束腰連身衣（微收腰）
+    let w_top = sw * 0.46;
+    let w_mid = sw * 0.36;
+    let w_bot = sw * 0.44;
+    let mid_c = (sc.0 + down_x * (torso_h * 0.55), sc.1 + down_y * (torso_h * 0.55));
+    draw_oriented_quad(
+        rgba,
+        (sc.0 - tx * w_top, sc.1 - ty * w_top),
+        (sc.0 + tx * w_top, sc.1 + ty * w_top),
+        (mid_c.0 + tx * w_mid, mid_c.1 + ty * w_mid),
+        (mid_c.0 - tx * w_mid, mid_c.1 - ty * w_mid),
+        inner_top,
+        border,
+        2.0,
+    );
+    draw_oriented_quad(
+        rgba,
+        (mid_c.0 - tx * w_mid, mid_c.1 - ty * w_mid),
+        (mid_c.0 + tx * w_mid, mid_c.1 + ty * w_mid),
+        (waist_c.0 + tx * w_bot, waist_c.1 + ty * w_bot),
+        (waist_c.0 - tx * w_bot, waist_c.1 - ty * w_bot),
+        bodysuit,
+        border,
+        2.0,
+    );
+
+    // 3. 短版立領戰術外套（覆蓋上半胸與雙肩＋中央拉鍊＋立領）
+    let j_bot = (sc.0 + down_x * (torso_h * 0.42), sc.1 + down_y * (torso_h * 0.42));
+    draw_oriented_quad(
+        rgba,
+        (sc.0 - tx * (sw * 0.52), sc.1 - ty * (sw * 0.52) - 8.0),
+        (sc.0 + tx * (sw * 0.52), sc.1 + ty * (sw * 0.52) - 8.0),
+        (j_bot.0 + tx * (sw * 0.48), j_bot.1 + ty * (sw * 0.48)),
+        (j_bot.0 - tx * (sw * 0.48), j_bot.1 - ty * (sw * 0.48)),
+        jacket_col,
+        border,
+        2.2,
+    );
+    // 高領＋拉鍊線
+    draw_oriented_quad(
+        rgba,
+        (sc.0 - tx * (sw * 0.18), sc.1 - ty * (sw * 0.18) - 22.0),
+        (sc.0 + tx * (sw * 0.18), sc.1 + ty * (sw * 0.18) - 22.0),
+        (sc.0 + tx * (sw * 0.22), sc.1 + ty * (sw * 0.22) - 2.0),
+        (sc.0 - tx * (sw * 0.22), sc.1 - ty * (sw * 0.22) - 2.0),
+        cuff_col,
+        border,
+        1.8,
+    );
+    draw_thick_segment(
+        rgba,
+        (sc.0, sc.1 - 20.0),
+        (sc.0 + down_x * (torso_h * 0.28), sc.1 + down_y * (torso_h * 0.28)),
+        1.5,
+        [148, 163, 184],
+        0.9,
+    );
+
+    // 4. 黑色戰術全指手套
+    let glove_sz = (sw * 0.22).clamp(16.0, 40.0);
+    draw_oriented_glove(rgba, el, hl, glove_sz, false);
+    draw_oriented_glove(rgba, er, hr, glove_sz, false);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,6 +1762,20 @@ mod tests {
                 enable_clones: false,
             };
             proc.apply_in_place(&mut frame, Some(&mask), Some(&bg), pose, Some("👍 按讚"), &settings);
+        }
+
+        for &(of, _) in OutfitOverlayKind::all_with_labels() {
+            let settings = AvatarSettings {
+                enabled: true,
+                silhouette_material: SilhouetteMaterial::Normal,
+                head_mask: HeadMaskKind::None,
+                full_body_avatar: FullBodyAvatarKind::None,
+                outfit: of,
+                custom_head_png: String::new(),
+                head_scale: 1.0,
+                enable_clones: false,
+            };
+            proc.apply_in_place(&mut frame, Some(&mask), Some(&bg), pose, None, &settings);
         }
 
         assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
