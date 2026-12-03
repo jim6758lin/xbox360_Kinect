@@ -113,6 +113,8 @@ pub struct GestureSettings {
     pub on_left_hand_head: GestureAction,
     pub on_right_arm_90: GestureAction,
     pub on_left_arm_up: GestureAction,
+    pub on_punch_right: GestureAction,
+    pub on_punch_left: GestureAction,
     pub custom_poses: Vec<CustomPose>,
 }
 
@@ -129,6 +131,8 @@ impl Default for GestureSettings {
             on_left_hand_head: GestureAction::PlaqueHaoBangBang,
             on_right_arm_90: GestureAction::EnergySword,
             on_left_arm_up: GestureAction::None,
+            on_punch_right: GestureAction::None,
+            on_punch_left: GestureAction::None,
             custom_poses: Vec::new(),
         }
     }
@@ -272,6 +276,7 @@ pub struct GestureRecognizer {
 
     // 雙手碰頭（落雷）追蹤狀態
     hands_on_head_since: Option<Instant>,
+    hands_on_head_last_seen: Instant,
     last_hands_on_head_at: Instant,
 
     // 右手碰頭追蹤狀態
@@ -293,6 +298,14 @@ pub struct GestureRecognizer {
     left_arm_up_since: Option<Instant>,
     left_arm_up_last_seen: Instant,
     last_left_arm_up_at: Instant,
+
+    // 右／左手出拳追蹤狀態
+    punch_right_since: Option<Instant>,
+    punch_right_last_seen: Instant,
+    last_punch_right_at: Instant,
+    punch_left_since: Option<Instant>,
+    punch_left_last_seen: Instant,
+    last_punch_left_at: Instant,
 
     // 自訂姿勢追蹤狀態（索引對應 GestureSettings::custom_poses）
     pose_hold_since: Vec<Option<Instant>>,
@@ -369,6 +382,7 @@ impl GestureRecognizer {
             hands_up_last_seen: past,
             last_hands_up_at: past,
             hands_on_head_since: None,
+            hands_on_head_last_seen: past,
             last_hands_on_head_at: past,
             right_head_since: None,
             right_head_last_seen: past,
@@ -382,6 +396,12 @@ impl GestureRecognizer {
             left_arm_up_since: None,
             left_arm_up_last_seen: past,
             last_left_arm_up_at: past,
+            punch_right_since: None,
+            punch_right_last_seen: past,
+            last_punch_right_at: past,
+            punch_left_since: None,
+            punch_left_last_seen: past,
+            last_punch_left_at: past,
             pose_hold_since: Vec::new(),
             pose_last_fired: Vec::new(),
         }
@@ -437,7 +457,7 @@ impl GestureRecognizer {
             fired.push(("左手揮手".to_string(), settings.on_wave_left));
         }
 
-        // 3. 雙手舉高偵測（雙手高於頭頂且張開距離 > 0.36m，避免與雙手碰頭衝突，停留 0.45 秒）：熊熊火焰鬥氣
+        // 3. 雙手舉高偵測（雙手高於頭頂且張開距離 > 0.36m，停留 2 秒）：熊熊火焰鬥氣
         let dist_lh = vec3_dist(skel.hand_left, skel.head);
         let dist_rh = vec3_dist(skel.hand_right, skel.head);
         let hands_up = skel.hand_left.y > skel.head.y + 0.08
@@ -450,37 +470,35 @@ impl GestureRecognizer {
             &mut self.hands_up_last_seen,
             &mut self.last_hands_up_at,
             now,
-            Duration::from_millis(450),
+            Duration::from_millis(2000),
             Duration::from_millis(6200),
         ) && settings.on_hands_up != GestureAction::None
         {
             fired.push(("雙手舉高".to_string(), settings.on_hands_up));
         }
 
-        // 4. 雙手碰頭偵測：雙手皆接近頭部且高於肩部，停留 0.25 秒
+        // 4. 雙手碰頭偵測：雙手皆接近頭部且高於肩部，停留 2 秒
         let both_near_head = dist_lh < 0.36
             && dist_rh < 0.36
             && skel.hand_left.y >= skel.shoulder_center.y + 0.04
             && skel.hand_right.y >= skel.shoulder_center.y + 0.04;
-        if both_near_head {
-            let since = self.hands_on_head_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(250)
-                && now.duration_since(self.last_hands_on_head_at) >= Duration::from_millis(2200)
-            {
-                self.last_hands_on_head_at = now;
-                self.hands_on_head_since = None;
-                if settings.on_hands_on_head != GestureAction::None {
-                    fired.push(("雙手碰頭".to_string(), settings.on_hands_on_head));
-                }
-            }
-        } else {
-            self.hands_on_head_since = None;
+        if check_hold_with_grace(
+            both_near_head,
+            &mut self.hands_on_head_since,
+            &mut self.hands_on_head_last_seen,
+            &mut self.last_hands_on_head_at,
+            now,
+            Duration::from_millis(2000),
+            Duration::from_millis(2200),
+        ) && settings.on_hands_on_head != GestureAction::None
+        {
+            fired.push(("雙手碰頭".to_string(), settings.on_hands_on_head));
         }
 
         let left_hand_down = skel.hand_left.y < skel.shoulder_center.y;
         let right_hand_down = skel.hand_right.y < skel.shoulder_center.y;
 
-        // 5. 右手碰頭偵測：右手碰到頭部且左手未舉起，立即觸發（0.15 秒去抖）
+        // 5. 右手碰頭偵測：右手碰到頭部且左手未舉起，停留 2 秒
         let right_head = !both_near_head
             && left_hand_down
             && dist_rh < 0.36
@@ -491,14 +509,14 @@ impl GestureRecognizer {
             &mut self.right_head_last_seen,
             &mut self.last_right_head_at,
             now,
-            Duration::from_millis(150),
+            Duration::from_millis(2000),
             Duration::from_millis(3000),
         ) && settings.on_right_hand_head != GestureAction::None
         {
             fired.push(("右手碰頭".to_string(), settings.on_right_hand_head));
         }
 
-        // 6. 左手碰頭偵測：左手碰到頭部且右手未舉起，不用等 2 秒立即觸發（0.15 秒去抖）→ 好棒棒~
+        // 6. 左手碰頭偵測：左手碰到頭部且右手未舉起，停留 2 秒 → 好棒棒~
         let left_head = !both_near_head
             && right_hand_down
             && dist_lh < 0.38
@@ -509,7 +527,7 @@ impl GestureRecognizer {
             &mut self.left_head_last_seen,
             &mut self.last_left_head_at,
             now,
-            Duration::from_millis(150),
+            Duration::from_millis(2000),
             Duration::from_millis(3500),
         ) && settings.on_left_hand_head != GestureAction::None
         {
@@ -544,7 +562,7 @@ impl GestureRecognizer {
             fired.push(("右手高舉".to_string(), settings.on_right_arm_90));
         }
 
-        // 8. 左手高舉偵測：左手高於左肘且遠離頭部、右手未舉起，停留 0.6 秒
+        // 8. 左手高舉偵測：左手高於左肘且遠離頭部、右手未舉起，停留 2 秒
         let left_arm_up = right_hand_down
             && dist_lh >= 0.38
             && skel.hand_left.y > skel.elbow_left.y + 0.08
@@ -555,14 +573,56 @@ impl GestureRecognizer {
             &mut self.left_arm_up_last_seen,
             &mut self.last_left_arm_up_at,
             now,
-            Duration::from_millis(600),
+            Duration::from_millis(2000),
             Duration::from_millis(3000),
         ) && settings.on_left_arm_up != GestureAction::None
         {
             fired.push(("左手高舉".to_string(), settings.on_left_arm_up));
         }
 
-        // 7. 自訂靜態姿勢比對（餘弦相似度 >= 0.90 停留 0.35 秒）
+        // 9. 右／左手出拳偵測（手臂伸直向前／外伸出，於胸肩高度停留 2 秒）
+        let punch_right = cos_elbow < -0.72
+            && (skel.hand_right.y - skel.shoulder_right.y).abs() < 0.22
+            && vec3_dist(skel.hand_right, skel.shoulder_right) > 0.42;
+        if check_hold_with_grace(
+            punch_right,
+            &mut self.punch_right_since,
+            &mut self.punch_right_last_seen,
+            &mut self.last_punch_right_at,
+            now,
+            Duration::from_millis(2000),
+            Duration::from_millis(3000),
+        ) && settings.on_punch_right != GestureAction::None
+        {
+            fired.push(("右手出拳".to_string(), settings.on_punch_right));
+        }
+
+        let lux = skel.shoulder_left.x - skel.elbow_left.x;
+        let luy = skel.shoulder_left.y - skel.elbow_left.y;
+        let luz = skel.shoulder_left.z - skel.elbow_left.z;
+        let lfx = skel.hand_left.x - skel.elbow_left.x;
+        let lfy = skel.hand_left.y - skel.elbow_left.y;
+        let lfz = skel.hand_left.z - skel.elbow_left.z;
+        let lu_len = (lux * lux + luy * luy + luz * luz).sqrt().max(1e-4);
+        let lf_len = (lfx * lfx + lfy * lfy + lfz * lfz).sqrt().max(1e-4);
+        let cos_elbow_left = ((lux * lfx + luy * lfy + luz * lfz) / (lu_len * lf_len)).clamp(-1.0, 1.0);
+        let punch_left = cos_elbow_left < -0.72
+            && (skel.hand_left.y - skel.shoulder_left.y).abs() < 0.22
+            && vec3_dist(skel.hand_left, skel.shoulder_left) > 0.42;
+        if check_hold_with_grace(
+            punch_left,
+            &mut self.punch_left_since,
+            &mut self.punch_left_last_seen,
+            &mut self.last_punch_left_at,
+            now,
+            Duration::from_millis(2000),
+            Duration::from_millis(3000),
+        ) && settings.on_punch_left != GestureAction::None
+        {
+            fired.push(("左手出拳".to_string(), settings.on_punch_left));
+        }
+
+        // 10. 自訂靜態姿勢比對（餘弦相似度 >= 0.90 停留 2 秒）
         let pose_len = settings.custom_poses.len();
         if self.pose_hold_since.len() != pose_len {
             self.pose_hold_since.resize(pose_len, None);
@@ -579,7 +639,7 @@ impl GestureRecognizer {
                 let sim = cosine_similarity(&cur_feat, &pose.feature);
                 if sim >= 0.90 {
                     let since = self.pose_hold_since[idx].get_or_insert(now);
-                    if now.duration_since(*since) >= Duration::from_millis(350)
+                    if now.duration_since(*since) >= Duration::from_millis(2000)
                         && now.duration_since(self.pose_last_fired[idx]) >= Duration::from_millis(2200)
                     {
                         self.pose_last_fired[idx] = now;

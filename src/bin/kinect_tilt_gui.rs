@@ -217,6 +217,14 @@ fn push_ai_log(st: &mut SharedState, msg: String) {
     st.ai_gesture_logs.push_back(entry);
 }
 
+/// 將 640×480 畫面像素座標換算為九宮格編號（1 ~ 9，由左至右、由上至下）
+#[inline]
+fn px_to_grid_cell(px: (f32, f32)) -> usize {
+    let col = ((px.0 / COLOR_WIDTH as f32) * 3.0).floor().clamp(0.0, 2.0) as usize;
+    let row = ((px.1 / COLOR_HEIGHT as f32) * 3.0).floor().clamp(0.0, 2.0) as usize;
+    row * 3 + col + 1
+}
+
 impl Default for SharedState {
     fn default() -> Self {
         Self {
@@ -565,6 +573,7 @@ fn spawn_capture_worker(
         let mut latest_hand_analysis: Option<HandAnalysis> = None;
         let mut last_logged_arm_pose = String::new();
         let mut last_arm_log_at = Instant::now() - Duration::from_secs(10);
+        let mut last_grid_cells: (Option<usize>, Option<usize>) = (None, None);
         let mut last_logged_finger_gesture = String::new();
         let mut last_finger_log_at = Instant::now() - Duration::from_secs(10);
 
@@ -943,7 +952,29 @@ fn spawn_capture_worker(
                             st.fps = fps;
                         }
 
-                        // 更新即時手臂／手指關節遙測列與 LOG 紀錄
+                        // 更新即時手臂／手指關節／九宮格手部位置遙測列與 LOG 紀錄
+                        let left_cell = skeleton_overlay.left_hand_px.map(px_to_grid_cell);
+                        let right_cell = skeleton_overlay.right_hand_px.map(px_to_grid_cell);
+                        if (left_cell.is_some() || right_cell.is_some())
+                            && (left_cell, right_cell) != last_grid_cells
+                        {
+                            last_grid_cells = (left_cell, right_cell);
+                            let mut parts = Vec::new();
+                            if let Some(lc) = left_cell {
+                                parts.push(format!("左手出現在格子：{}", lc));
+                            }
+                            if let Some(rc) = right_cell {
+                                parts.push(format!("右手出現在格子：{}", rc));
+                            }
+                            push_ai_log(&mut st, format!("【手部位置】{}", parts.join(" ｜ ")));
+                        }
+
+                        let cell_str = format!(
+                            "格位(L:{} R:{})",
+                            left_cell.map_or("-".to_string(), |c| c.to_string()),
+                            right_cell.map_or("-".to_string(), |c| c.to_string())
+                        );
+
                         let elbow_str = match latest_arm_pose.as_ref() {
                             Some(arm) => {
                                 if arm.summary != "自然垂放"
@@ -955,8 +986,9 @@ fn spawn_capture_worker(
                                     push_ai_log(
                                         &mut st,
                                         format!(
-                                            "【手臂姿勢】{} ｜ 左肘:{:.0}° 右肘:{:.0}° ｜ 頭距(L:{:.2}m R:{:.2}m) 雙手距:{:.2}m",
+                                            "【手臂姿勢】{} ｜ {} ｜ 左肘:{:.0}° 右肘:{:.0}° ｜ 頭距(L:{:.2}m R:{:.2}m) 雙手距:{:.2}m",
                                             arm.summary,
+                                            cell_str,
                                             arm.left_elbow_deg,
                                             arm.right_elbow_deg,
                                             arm.dist_left_head_m,
@@ -966,14 +998,15 @@ fn spawn_capture_worker(
                                     );
                                 }
                                 format!(
-                                    "手臂:[{}] 左肘:{:.0}° 右肘:{:.0}° 雙手距:{:.2}m",
+                                    "手臂:[{}] {} 左肘:{:.0}° 右肘:{:.0}° 雙手距:{:.2}m",
                                     arm.summary,
+                                    cell_str,
                                     arm.left_elbow_deg,
                                     arm.right_elbow_deg,
                                     arm.hand_span_m
                                 )
                             }
-                            None => "身體骨架: 未偵測".to_string(),
+                            None => format!("身體骨架: 未偵測 ｜ {}", cell_str),
                         };
                         if let Some(ha) = latest_hand_analysis.as_ref() {
                             let a = &ha.finger_angles_deg;
@@ -1703,6 +1736,22 @@ impl KinectTiltApp {
                             [egui::pos2(c.x, c.y - 10.0), egui::pos2(c.x, c.y + 10.0)],
                             cross,
                         );
+
+                        // 繪製九宮格 1~9 編號（由左至右、由上至下）
+                        for row in 0..3 {
+                            for col in 0..3 {
+                                let cell_num = row * 3 + col + 1;
+                                let tx = rect.left() + rect.width() * (col as f32 / 3.0) + 8.0;
+                                let ty = rect.top() + rect.height() * (row as f32 / 3.0) + 6.0;
+                                ui.painter().text(
+                                    egui::pos2(tx, ty),
+                                    egui::Align2::LEFT_TOP,
+                                    format!("{}", cell_num),
+                                    egui::FontId::proportional(14.0),
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+                                );
+                            }
+                        }
                     }
                 } else {
                     draw_placeholder(ui, rect, "正在等待第一張攝影機影像...", None);
@@ -1787,6 +1836,8 @@ impl KinectTiltApp {
                                         (egui::Color32::from_rgb(251, 191, 36), true)
                                     } else if line.contains("【手指手勢】") {
                                         (egui::Color32::from_rgb(56, 189, 248), false)
+                                    } else if line.contains("【手部位置】") {
+                                        (egui::Color32::from_rgb(52, 211, 153), false)
                                     } else {
                                         (egui::Color32::from_rgb(165, 177, 194), false)
                                     };
@@ -2858,6 +2909,18 @@ impl KinectTiltApp {
                         "gesture_left_arm_up",
                         "左手高舉：",
                         &mut self.config.gestures.on_left_arm_up,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_punch_right",
+                        "右手出拳：",
+                        &mut self.config.gestures.on_punch_right,
+                    );
+                    gestures_changed |= gesture_action_row(
+                        ui,
+                        "gesture_punch_left",
+                        "左手出拳：",
+                        &mut self.config.gestures.on_punch_left,
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {

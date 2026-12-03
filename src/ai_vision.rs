@@ -569,6 +569,23 @@ pub fn classify_arm_poses(skel: &SkeletonSnapshot) -> ArmPoseAnalysis {
         tags.push("右手碰頭");
     }
 
+    // 4. 左／右手出拳判斷（手臂伸直 > 136°、拳頭位於胸肩水平高度並向前／外伸出）
+    let sl = [skel.shoulder_left.x, skel.shoulder_left.y, skel.shoulder_left.z];
+    let sr = [skel.shoulder_right.x, skel.shoulder_right.y, skel.shoulder_right.z];
+    let l_punch = left_elbow_deg > 136.0
+        && (skel.hand_left.y - skel.shoulder_left.y).abs() < 0.22
+        && dist3(lh, sl) > 0.42;
+    let r_punch = right_elbow_deg > 136.0
+        && (skel.hand_right.y - skel.shoulder_right.y).abs() < 0.22
+        && dist3(rh, sr) > 0.42;
+    if l_punch && r_punch {
+        tags.push("雙手同時出拳");
+    } else if l_punch {
+        tags.push("左手出拳");
+    } else if r_punch {
+        tags.push("右手出拳");
+    }
+
     let summary = if tags.is_empty() {
         "自然垂放".to_string()
     } else {
