@@ -224,6 +224,7 @@ pub struct AvatarProcessor {
     src_copy: Vec<u8>,
     avatar_fg_mask: Vec<u8>,
     has_avatar_fg_mask: bool,
+    last_rendered_pose: Option<AvatarPoseInput>,
     renderer_3d: Option<crate::avatar_3d::Avatar3DRenderer>,
     renderer_3d_failed: bool,
 }
@@ -247,6 +248,7 @@ impl AvatarProcessor {
             src_copy: vec![0u8; VCAM_WIDTH * VCAM_HEIGHT * 4],
             avatar_fg_mask: vec![0u8; VCAM_WIDTH * VCAM_HEIGHT],
             has_avatar_fg_mask: false,
+            last_rendered_pose: None,
             renderer_3d: None,
             renderer_3d_failed: false,
         }
@@ -259,6 +261,11 @@ impl AvatarProcessor {
         } else {
             None
         }
+    }
+
+    /// 取得目前啟用全身虛擬角色（或頭套＋換裝聯動替身）的實際畫面關節座標（供光劍／拳套／波動氣功／籃球對齊手部）
+    pub fn active_skeleton_pose(&self) -> Option<AvatarPoseInput> {
+        self.last_rendered_pose
     }
 
     /// 取得或延遲初始化 3D VRM/GLB `wgpu` 離線渲染器
@@ -335,6 +342,7 @@ impl AvatarProcessor {
     ) {
         if !settings.enabled || rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
             self.has_avatar_fg_mask = false;
+            self.last_rendered_pose = None;
             return;
         }
 
@@ -412,6 +420,9 @@ impl AvatarProcessor {
                     {
                         *m = px[3];
                     }
+                    self.last_rendered_pose = Some(renderer.projected_pose());
+                } else {
+                    self.last_rendered_pose = Some(effective_pose);
                 }
             } else {
                 // 2D/體素全身偶：先保留純背景快照，繪製後比對差異產生角色輪廓遮罩
@@ -436,6 +447,7 @@ impl AvatarProcessor {
                     }
                 }
                 Self::update_diff_mask(&mut self.avatar_fg_mask, rgba, &self.src_copy);
+                self.last_rendered_pose = Some(effective_pose);
             }
         } else {
             // 2. 若同時選用「動態頭套」與「AR 虛擬換裝 / 配件」，聯動隱藏真人本體，僅以背景＋模擬替身合成
@@ -454,8 +466,10 @@ impl AvatarProcessor {
                 self.src_copy.copy_from_slice(rgba);
                 draw_simulated_combo_body_base(rgba, &outfit_pose);
                 self.has_avatar_fg_mask = true;
+                self.last_rendered_pose = Some(outfit_pose);
             } else {
                 self.has_avatar_fg_mask = false;
+                self.last_rendered_pose = None;
                 // 非全身／非聯動模式時，套用「輪廓材質變身」與「影分身之術」
                 if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
                     if settings.silhouette_material != SilhouetteMaterial::Normal {

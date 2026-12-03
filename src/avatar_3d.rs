@@ -232,6 +232,7 @@ pub struct Avatar3DRenderer {
     sampler: wgpu::Sampler,
     model: GpuModel,
     frame_rgba: Vec<u8>,
+    projected_pose: AvatarPoseInput,
     smooth_root_offset: Vec3,
     smooth_head_rot: Vec3,
     smooth_size_scale: f32,
@@ -438,6 +439,7 @@ impl Avatar3DRenderer {
             sampler,
             model,
             frame_rgba: vec![0u8; VCAM_WIDTH * VCAM_HEIGHT * 4],
+            projected_pose: AvatarPoseInput::default(),
             smooth_root_offset: Vec3::ZERO,
             smooth_head_rot: Vec3::ZERO,
             smooth_size_scale: 1.0,
@@ -855,6 +857,11 @@ impl Avatar3DRenderer {
         &self.frame_rgba
     }
 
+    /// 取得最近一次 3D 角色關節投影至 640×480 畫面的 2D 座標（供光劍／拳套等特效對齊手部）
+    pub fn projected_pose(&self) -> AvatarPoseInput {
+        self.projected_pose
+    }
+
     /// 計算當幀骨骼姿態並透過 `wgpu` 離線渲染為 640×480 RGBA8 透明背景影像
     pub fn render_rgba(
         &mut self,
@@ -899,13 +906,46 @@ impl Avatar3DRenderer {
             Vec3::new(0.0, self.model.focus_y, 0.0),
             Vec3::Y,
         );
+        let view_proj = proj * view;
+        // 投影 3D 骨骼關節至 640×480 畫面座標，使光劍／拳套／波動拳等特效精準貼合 3D 角色手部
+        let proj_bone = |bone_opt: Option<usize>| -> Option<(f32, f32)> {
+            let idx = bone_opt?;
+            let clip = view_proj * world_mats.get(idx)?.w_axis;
+            if clip.w.abs() < 1e-4 {
+                return None;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let px = (ndc.x * 0.5 + 0.5) * VCAM_WIDTH as f32;
+            let py = (0.5 - ndc.y * 0.5) * VCAM_HEIGHT as f32;
+            Some((px, py))
+        };
+        let hb = &self.model.humanoid;
+        let sl_2d = proj_bone(hb.left_upper_arm);
+        let sr_2d = proj_bone(hb.right_upper_arm);
+        let sw_2d = match (sl_2d, sr_2d) {
+            (Some(a), Some(b)) => ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt(),
+            _ => pose.shoulder_width_px,
+        };
+        self.projected_pose = AvatarPoseInput {
+            head_px: proj_bone(hb.head).or(pose.head_px),
+            shoulder_center_px: proj_bone(hb.chest.or(hb.spine)).or(pose.shoulder_center_px),
+            shoulder_left_px: sl_2d.or(pose.shoulder_left_px),
+            shoulder_right_px: sr_2d.or(pose.shoulder_right_px),
+            elbow_left_px: proj_bone(hb.left_lower_arm).or(pose.elbow_left_px),
+            elbow_right_px: proj_bone(hb.right_lower_arm).or(pose.elbow_right_px),
+            hand_left_px: proj_bone(hb.left_hand).or(pose.hand_left_px),
+            hand_right_px: proj_bone(hb.right_hand).or(pose.hand_right_px),
+            hip_center_px: proj_bone(hb.hips).or(pose.hip_center_px),
+            shoulder_width_px: sw_2d,
+        };
+
         let rim = match hand_gesture {
             Some(g) if g.contains("✌️") || g.contains("🤟") => [1.0, 0.42, 0.72, 1.0],
             Some(g) if g.contains("👍") => [1.0, 0.85, 0.28, 1.0],
             _ => [0.35, 0.75, 1.0, 1.0],
         };
         let cam_uniform = CameraUniform {
-            view_proj: (proj * view).to_cols_array_2d(),
+            view_proj: view_proj.to_cols_array_2d(),
             light_dir: [
                 0.35,
                 0.75,

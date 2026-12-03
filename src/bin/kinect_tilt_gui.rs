@@ -1127,9 +1127,37 @@ fn spawn_capture_worker(
                         None
                     };
 
+                    // 若啟用全身虛擬角色（或頭套＋換裝聯動替身），光劍／拳套／波動氣功／籃球等特效亦同步對齊虛擬角色手部與肘部座標
+                    let effect_overlay = if avatar.enabled {
+                        if let Some(av_pose) = avatar_processor.active_skeleton_pose() {
+                            if let Some((hx, _)) = av_pose.head_px {
+                                latest_head_x = hx;
+                            }
+                            SkeletonOverlayInput {
+                                right_hand_px: av_pose.hand_right_px.or(skeleton_overlay.right_hand_px),
+                                right_elbow_px: av_pose
+                                    .elbow_right_px
+                                    .or(skeleton_overlay.right_elbow_px),
+                                left_hand_px: av_pose.hand_left_px.or(skeleton_overlay.left_hand_px),
+                                left_palm_px: skeleton_overlay
+                                    .left_palm_px
+                                    .and(av_pose.hand_left_px),
+                                right_palm_px: skeleton_overlay
+                                    .right_palm_px
+                                    .and(av_pose.hand_right_px),
+                                hands_above_head: skeleton_overlay.hands_above_head,
+                                hand_span_m: skeleton_overlay.hand_span_m,
+                            }
+                        } else {
+                            skeleton_overlay
+                        }
+                    } else {
+                        skeleton_overlay
+                    };
+
                     particles.update_and_render(
                         &mut local_rgba,
-                        skeleton_overlay,
+                        effect_overlay,
                         effect_fg_mask,
                     );
 
