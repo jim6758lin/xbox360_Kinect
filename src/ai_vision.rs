@@ -63,6 +63,8 @@ pub struct HandAnalysis {
     pub gesture_name: &'static str,
     /// 實際手掌／拳頭中心（中指根部關鍵點 9）於 640×480 畫面中的像素座標
     pub palm_center_px: (f32, f32),
+    /// 實際偵測到的伸展手指指尖聚合座標（看不到手指時為 `None`，用於精準觸發與顯示 R/L 氣流）
+    pub finger_anchor_px: Option<(f32, f32)>,
 }
 
 /// 雙手／手臂即時姿勢分析結果（高舉、90°、小於45°、碰頭與關節角度／距離）
@@ -578,6 +580,15 @@ impl AiVisionEngine {
             thumb_down,
         );
 
+        let finger_anchor_px = compute_finger_anchor_px(
+            &pt,
+            &finger_angles_deg,
+            &tip_to_wrist_ratio,
+            x0,
+            y0,
+            px_scale,
+        );
+
         Some(HandAnalysis {
             confidence,
             finger_angles_deg,
@@ -586,6 +597,7 @@ impl AiVisionEngine {
             thumb_index_gap_ratio,
             gesture_name,
             palm_center_px,
+            finger_anchor_px,
         })
     }
 
@@ -879,6 +891,51 @@ fn joint_angle_deg(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
     cos_t.acos().to_degrees()
 }
 
+/// 計算可見伸展手指的畫面聚合座標（優先取食指/中指/無名指/小指伸直指尖平均，其次取拇指指尖；若看不到任何手指則回傳 `None`）
+fn compute_finger_anchor_px<F>(
+    pt: &F,
+    angles: &[f32; 5],
+    ratios: &[f32; 5],
+    x0: f32,
+    y0: f32,
+    px_scale: f32,
+) -> Option<(f32, f32)>
+where
+    F: Fn(usize) -> [f32; 3],
+{
+    let main_fingers = [(1usize, 8usize), (2, 12), (3, 16), (4, 20)];
+    let mut sum_x = 0.0_f32;
+    let mut sum_y = 0.0_f32;
+    let mut count = 0_usize;
+
+    for (finger_idx, tip_idx) in main_fingers {
+        if angles[finger_idx] > 118.0 && ratios[finger_idx] > 1.28 {
+            let tip = pt(tip_idx);
+            sum_x += x0 + tip[0] * px_scale;
+            sum_y += y0 + tip[1] * px_scale;
+            count += 1;
+        }
+    }
+
+    if count > 0 {
+        return Some((
+            (sum_x / count as f32).clamp(0.0, VCAM_WIDTH as f32 - 1.0),
+            (sum_y / count as f32).clamp(0.0, VCAM_HEIGHT as f32 - 1.0),
+        ));
+    }
+
+    // 若僅伸出大拇指（例如比讚）也視為可見手指
+    if angles[0] > 125.0 && ratios[0] > 1.10 {
+        let tip = pt(4);
+        return Some((
+            (x0 + tip[0] * px_scale).clamp(0.0, VCAM_WIDTH as f32 - 1.0),
+            (y0 + tip[1] * px_scale).clamp(0.0, VCAM_HEIGHT as f32 - 1.0),
+        ));
+    }
+
+    None
+}
+
 /// 依據 5 指關節彎曲角與指尖到手腕距離判斷靜態手勢
 fn classify_finger_gesture(
     angles: &[f32; 5],
@@ -1041,5 +1098,38 @@ mod tests {
         // 掌長過小（崩潰點）或過大應被拒絕
         assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 200.0), (302.0, 195.0)));
         assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 200.0), (300.0, 90.0)));
+    }
+
+    #[test]
+    fn test_compute_finger_anchor_px_requires_visible_fingers() {
+        let pt = |idx: usize| -> [f32; 3] {
+            match idx {
+                8 => [100.0, 40.0, 0.0],
+                12 => [120.0, 30.0, 0.0],
+                4 => [60.0, 80.0, 0.0],
+                _ => [110.0, 110.0, 0.0],
+            }
+        };
+        // 食指與中指伸出時應取兩指尖平均
+        let two_fingers = compute_finger_anchor_px(
+            &pt,
+            &[90.0, 165.0, 170.0, 70.0, 70.0],
+            &[1.0, 1.8, 1.9, 0.9, 0.9],
+            10.0,
+            20.0,
+            1.0,
+        );
+        assert_eq!(two_fingers, Some((120.0, 55.0)));
+
+        // 看不到任何伸展手指（握拳／遮擋）應回傳 None
+        let no_fingers = compute_finger_anchor_px(
+            &pt,
+            &[85.0, 80.0, 75.0, 70.0, 65.0],
+            &[0.9, 1.0, 1.0, 0.9, 0.8],
+            10.0,
+            20.0,
+            1.0,
+        );
+        assert_eq!(no_fingers, None);
     }
 }

@@ -502,21 +502,17 @@ fn evaluate_verified_palms(
         let right_ha = rh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, re_px));
         let left_ha = lh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, le_px));
 
-        if let Some(ha) = right_ha.as_ref() {
-            *verified_right_palm = Some(ha.palm_center_px);
+        if let Some(finger_px) = right_ha.as_ref().and_then(|ha| ha.finger_anchor_px) {
+            *verified_right_palm = Some(finger_px);
             *last_verified_right_at = now_hand;
-        } else if rh_px.is_none()
-            || now_hand.duration_since(*last_verified_right_at) > Duration::from_millis(350)
-        {
+        } else {
             *verified_right_palm = None;
         }
 
-        if let Some(ha) = left_ha.as_ref() {
-            *verified_left_palm = Some(ha.palm_center_px);
+        if let Some(finger_px) = left_ha.as_ref().and_then(|ha| ha.finger_anchor_px) {
+            *verified_left_palm = Some(finger_px);
             *last_verified_left_at = now_hand;
-        } else if lh_px.is_none()
-            || now_hand.duration_since(*last_verified_left_at) > Duration::from_millis(350)
-        {
+        } else {
             *verified_left_palm = None;
         }
 
