@@ -510,7 +510,7 @@ impl AiVisionEngine {
         } else {
             (hand_px.0, hand_px.1 - 18.0)
         };
-        let box_size = 152.0_f32;
+        let box_size = 136.0_f32;
         let half = box_size * 0.5;
         let x0 = (cx - half).clamp(0.0, VCAM_WIDTH as f32 - box_size);
         let y0 = (cy - half).clamp(0.0, VCAM_HEIGHT as f32 - box_size);
@@ -526,7 +526,7 @@ impl AiVisionEngine {
             return None;
         }
         let confidence = conf_raw[0];
-        if confidence < 0.50 {
+        if confidence < 0.32 {
             return None;
         }
 
