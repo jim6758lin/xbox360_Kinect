@@ -100,7 +100,7 @@ struct AppConfig {
     auto_start_vcam: bool,
     auto_tilt_enabled: bool,
     minimize_to_tray_on_close: bool,
-    global_hotkeys_enabled: bool,
+    auto_open_detached_and_minimize: bool,
     presets: Vec<AnglePreset>,
     effects: EffectSettings,
     gestures: GestureSettings,
@@ -115,7 +115,7 @@ impl Default for AppConfig {
             auto_start_vcam: true,
             auto_tilt_enabled: false,
             minimize_to_tray_on_close: true,
-            global_hotkeys_enabled: true,
+            auto_open_detached_and_minimize: false,
             presets: vec![
                 AnglePreset {
                     name: "坐姿".to_string(),
@@ -219,6 +219,7 @@ struct SharedState {
     fps: f32,
     started_at: Instant,
     ai_gesture_live_status: String,
+    ai_face_expression: String,
     ai_gesture_logs: VecDeque<String>,
     preview_left_palm_px: Option<(f32, f32)>,
     preview_right_palm_px: Option<(f32, f32)>,
@@ -269,6 +270,7 @@ impl Default for SharedState {
             fps: 0.0,
             started_at: Instant::now(),
             ai_gesture_live_status: "等待偵測骨架與手部關節...".to_string(),
+            ai_face_expression: String::new(),
             ai_gesture_logs: VecDeque::with_capacity(80),
             preview_left_palm_px: None,
             preview_right_palm_px: None,
@@ -276,8 +278,62 @@ impl Default for SharedState {
     }
 }
 
+/// 單一執行個體 Mutex 守衛，確保程式不會被重複開啟（`Drop` 時自動釋放句柄）
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 檢查程式是否已重複啟動；若已有實例在執行中則喚醒既有視窗、顯示提示並回傳 `None`
+fn acquire_single_instance_or_notify() -> Option<SingleInstanceGuard> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_RESTORE, SW_SHOW,
+        SetForegroundWindow, ShowWindow,
+    };
+    use windows::core::w;
+
+    let mutex_name = w!("Local\\Kinect360StudioSingleInstanceMutex");
+    let handle = unsafe { CreateMutexW(None, false, mutex_name) }.ok()?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            if let Ok(hwnd) = FindWindowW(
+                windows::core::PCWSTR::null(),
+                w!("Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效"),
+            ) {
+                if !hwnd.0.is_null() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            MessageBoxW(
+                None,
+                w!("Kinect 360 Studio 已經在執行中（可能已縮小至系統匣），已為您喚醒現有視窗，請勿重複啟動。"),
+                w!("Kinect 360 Studio"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
 /// 程式進入點：初始化視窗設定、自訂標題列圖示與啟動 `eframe`
 fn main() -> eframe::Result<()> {
+    let Some(_single_instance_guard) = acquire_single_instance_or_notify() else {
+        return Ok(());
+    };
+
     let icon_rgba = include_bytes!(concat!(env!("OUT_DIR"), "/icon_64.rgba")).to_vec();
     let icon_data = egui::IconData {
         rgba: icon_rgba,
@@ -807,8 +863,6 @@ fn spawn_capture_worker(
         let mut last_logged_finger_gesture = String::new();
         let mut last_finger_log_at = Instant::now() - Duration::from_secs(10);
         let mut latest_face_expr: Option<kinect_tilt::ai_vision::FaceExpressionAnalysis> = None;
-        let mut last_logged_face_expr = String::new();
-        let mut last_face_log_at = Instant::now() - Duration::from_secs(10);
 
         loop {
             let cmd = if active_capture.is_some() {
@@ -1450,28 +1504,14 @@ fn spawn_capture_worker(
                                 format!("{} ｜ 手指關節: 等待手部進入畫面...", elbow_str);
                         }
 
-                        if let Some(fe) = latest_face_expr.as_ref() {
-                            let face_summary = format!(
-                                "{} (左眼:{:.2} 右眼:{:.2} 張嘴:{:.2} 微笑:{:.2} 挑眉:{:.2})",
-                                fe.expression_name,
-                                fe.left_eye_open,
-                                fe.right_eye_open,
-                                fe.mouth_open,
-                                fe.smile_ratio,
-                                fe.brow_raise
-                            );
-                            st.ai_gesture_live_status =
-                                format!("{} ｜ 表情: {}", st.ai_gesture_live_status, face_summary);
-                            let is_expressive = fe.expression_name != "😐 自然神情";
-                            if is_expressive
-                                && (fe.expression_name != last_logged_face_expr
-                                    || last_face_log_at.elapsed() >= Duration::from_millis(1800))
-                            {
-                                last_logged_face_expr = fe.expression_name.to_string();
-                                last_face_log_at = Instant::now();
-                                push_ai_log(&mut st, format!("【臉部表情】{}", face_summary));
-                            }
-                        }
+                        st.ai_face_expression = if let Some(fe) = latest_face_expr.as_ref() {
+                            format!(
+                                "{} (微笑:{:.2} 張嘴:{:.2} 挑眉:{:.2})",
+                                fe.expression_name, fe.smile_ratio, fe.mouth_open, fe.brow_raise
+                            )
+                        } else {
+                            String::new()
+                        };
                     }
                     ctx.request_repaint();
                 }
@@ -1748,6 +1788,7 @@ struct KinectTiltApp {
     launch_on_startup: bool,
     autostart_status: String,
     detached_preview: bool,
+    pending_startup_minimize: bool,
     detached_always_on_top: bool,
     detached_show_palm_aura: bool,
     detached_fullscreen: bool,
@@ -1783,11 +1824,11 @@ impl KinectTiltApp {
         let tray_controller = TrayController::start(
             ctx,
             tray_tx,
-            config.global_hotkeys_enabled,
             Arc::clone(&force_exit),
             Arc::clone(&window_visible),
             Arc::clone(&main_hwnd),
         );
+        let auto_open_detached_and_minimize = config.auto_open_detached_and_minimize;
 
         Self {
             shared,
@@ -1824,7 +1865,8 @@ impl KinectTiltApp {
             new_sys_event_app: "calc.exe".to_string(),
             launch_on_startup,
             autostart_status: String::new(),
-            detached_preview: false,
+            detached_preview: auto_open_detached_and_minimize,
+            pending_startup_minimize: auto_open_detached_and_minimize,
             detached_always_on_top: true,
             detached_show_palm_aura: true,
             detached_fullscreen: false,
@@ -1915,7 +1957,7 @@ impl KinectTiltApp {
         }
     }
 
-    /// 處理來自系統匣右鍵選單或全域快捷鍵的動作
+    /// 處理來自系統匣右鍵選單的動作
     fn handle_tray_actions(
         &mut self,
         ctx: &egui::Context,
@@ -2297,7 +2339,7 @@ impl KinectTiltApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("縮至系統匣")
-                    .on_hover_text("隱藏視窗並在右下角系統匣背景常駐（快捷鍵：Ctrl+Alt+H）")
+                    .on_hover_text("隱藏視窗並在右下角系統匣背景常駐")
                     .clicked()
                 {
                     let ctx = ui.ctx().clone();
@@ -2366,6 +2408,7 @@ impl KinectTiltApp {
         ui: &mut egui::Ui,
         conn: &ConnectionState,
         ai_live_status: &str,
+        ai_face_expr: &str,
         ai_logs: &VecDeque<String>,
     ) {
         ui.vertical(|ui| {
@@ -2552,6 +2595,14 @@ impl KinectTiltApp {
                                 .size(12.5)
                                 .color(egui::Color32::from_rgb(125, 211, 252)),
                         );
+                        if !ai_face_expr.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("｜ {}", ai_face_expr))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(244, 114, 182)),
+                            );
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("清除 LOG").clicked() {
                                 if let Ok(mut st) = self.shared.lock() {
@@ -2598,8 +2649,6 @@ impl KinectTiltApp {
                                     } else if line.contains("【身體手勢】") {
                                         // 符合定義且有設定對應特效並實際觸發時，以亮金黃色粗體凸顯
                                         (egui::Color32::from_rgb(251, 191, 36), true)
-                                    } else if line.contains("【臉部表情】") {
-                                        (egui::Color32::from_rgb(244, 114, 182), false)
                                     } else if line.contains("【手指手勢】") {
                                         (egui::Color32::from_rgb(56, 189, 248), false)
                                     } else if line.contains("【手部位置】") {
@@ -2900,14 +2949,11 @@ impl KinectTiltApp {
                     }
                     if ui
                         .checkbox(
-                            &mut self.config.global_hotkeys_enabled,
-                            "啟用全域快捷鍵 (Ctrl+Alt+M/H/↑/↓/0)",
+                            &mut self.config.auto_open_detached_and_minimize,
+                            "開啟時自動開啟獨立視訊，並將主畫面縮小至系統匣",
                         )
                         .changed()
                     {
-                        if let Some(tray) = &self.tray_controller {
-                            tray.set_hotkeys_enabled(self.config.global_hotkeys_enabled);
-                        }
                         save_config(&self.config);
                     }
                     ui.add_space(4.0);
@@ -2943,11 +2989,11 @@ impl KinectTiltApp {
                 }
             });
 
-        ui.add_space(8.0);
-
-        // --- 區塊 C：Kinect 專屬俯仰角與預設組（一般 Webcam 時自動鎖定停用） ---
-        let kinect_enabled = is_connected && is_kinect;
-        egui::Frame::group(ui.style())
+        // --- 區塊 C：Kinect 專屬俯仰角與預設組（非 Kinect 視訊來源時自動隱藏整張卡片） ---
+        if is_kinect {
+            ui.add_space(8.0);
+            let kinect_enabled = is_connected;
+            egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(28, 32, 40))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(12))
@@ -3141,6 +3187,7 @@ impl KinectTiltApp {
                     }
                 });
             });
+        }
     }
 
     /// 分頁 2：Phase 4 + Phase 5 + Phase 6（隱私遮罩、虛擬背景與硬體深度去背、風格濾鏡、美肌與色彩調校）
@@ -4760,6 +4807,7 @@ impl eframe::App for KinectTiltApp {
             fps,
             last_msg,
             ai_live_status,
+            ai_face_expr,
             ai_logs,
         ) = {
             if let Ok(mut st) = self.shared.lock() {
@@ -4789,6 +4837,7 @@ impl eframe::App for KinectTiltApp {
                     st.fps,
                     st.last_message.clone(),
                     st.ai_gesture_live_status.clone(),
+                    st.ai_face_expression.clone(),
                     st.ai_gesture_logs.clone(),
                 )
             } else {
@@ -4811,6 +4860,7 @@ impl eframe::App for KinectTiltApp {
                     false,
                     0.0,
                     0.0,
+                    String::new(),
                     String::new(),
                     String::new(),
                     VecDeque::new(),
@@ -4928,11 +4978,17 @@ impl eframe::App for KinectTiltApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                self.ui_preview_panel(ui, &conn, &ai_live_status, &ai_logs);
+                self.ui_preview_panel(ui, &conn, &ai_live_status, &ai_face_expr, &ai_logs);
             });
 
         if self.detached_preview {
             self.show_detached_preview_viewport(ctx, &conn);
+        }
+
+        // 若勾選「開啟時自動開啟獨立視訊，並將主畫面縮小至系統匣」，待主視窗與獨立視訊建立後自動隱藏主畫面
+        if self.pending_startup_minimize {
+            self.pending_startup_minimize = false;
+            self.set_window_visible(ctx, false);
         }
     }
 

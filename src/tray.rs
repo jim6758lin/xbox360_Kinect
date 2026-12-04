@@ -1,8 +1,7 @@
-//! Windows 系統匣常駐與全域快捷鍵模組（Phase 7）
+//! Windows 系統匣常駐模組（Phase 7）
 //!
-//! 透過獨立 Win32 訊息迴圈執行緒建立系統匣圖示（`Shell_NotifyIconW`）、
-//! 右鍵快捷選單與全域快捷鍵（`RegisterHotKey`），即使主視窗縮小隱藏至系統匣，
-//! 仍可在任何應用程式中隨時微調 Kinect 仰角或切換暫離遮罩。
+//! 透過獨立 Win32 訊息迴圈執行緒建立系統匣圖示（`Shell_NotifyIconW`）與
+//! 右鍵快捷選單，即使主視窗縮小隱藏至系統匣，仍可隨時微調 Kinect 仰角或切換暫離遮罩。
 
 use eframe::egui;
 use std::ffi::OsStr;
@@ -17,10 +16,6 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
-    VK_DOWN, VK_H, VK_M, VK_UP,
-};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
@@ -30,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, HICON, ICONINFO, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW,
     SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
     WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::core::PCWSTR;
@@ -48,14 +43,7 @@ const MENU_TILT_DOWN: usize = 1005;
 const MENU_TILT_ZERO: usize = 1006;
 const MENU_EXIT_APP: usize = 1007;
 
-/// 全域快捷鍵 ID（搭配 Ctrl + Alt）
-const HK_TOGGLE_AWAY: i32 = 1; // Ctrl + Alt + M
-const HK_TILT_UP: i32 = 2;     // Ctrl + Alt + Up
-const HK_TILT_DOWN: i32 = 3;   // Ctrl + Alt + Down
-const HK_TILT_ZERO: i32 = 4;   // Ctrl + Alt + 0
-const HK_SHOW_HIDE: i32 = 5;   // Ctrl + Alt + H
-
-/// 由系統匣選單或全域快捷鍵觸發的事件
+/// 由系統匣選單觸發的事件
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleWindow,
@@ -67,32 +55,26 @@ pub enum TrayAction {
     ExitApp,
 }
 
-/// 系統匣與全域快捷鍵服務控制代碼（於 `Drop` 時自動移除圖示並結束背景執行緒）
+/// 系統匣服務控制代碼（於 `Drop` 時自動移除圖示並結束背景執行緒）
 pub struct TrayController {
     hwnd_raw: usize,
-    hotkeys_enabled: Arc<AtomicBool>,
     thread_handle: Option<JoinHandle<()>>,
 }
 
 impl TrayController {
-    /// 啟動系統匣圖示與全域快捷鍵背景訊息執行緒
+    /// 啟動系統匣圖示背景訊息執行緒
     pub fn start(
         ctx: egui::Context,
         action_tx: Sender<TrayAction>,
-        initial_hotkeys_enabled: bool,
         force_exit: Arc<AtomicBool>,
         window_visible: Arc<AtomicBool>,
         main_hwnd: Arc<AtomicUsize>,
     ) -> Self {
-        let hotkeys_enabled = Arc::new(AtomicBool::new(initial_hotkeys_enabled));
-        let hk_flag = Arc::clone(&hotkeys_enabled);
-
         let (hwnd_tx, hwnd_rx) = std::sync::mpsc::channel::<usize>();
         let handle = thread::spawn(move || {
             run_tray_message_loop(
                 ctx,
                 action_tx,
-                hk_flag,
                 force_exit,
                 window_visible,
                 main_hwnd,
@@ -103,14 +85,8 @@ impl TrayController {
         let hwnd_raw = hwnd_rx.recv().unwrap_or(0);
         Self {
             hwnd_raw,
-            hotkeys_enabled,
             thread_handle: Some(handle),
         }
-    }
-
-    /// 動態更新是否啟用全域快捷鍵
-    pub fn set_hotkeys_enabled(&self, enabled: bool) {
-        self.hotkeys_enabled.store(enabled, Ordering::Relaxed);
     }
 }
 
@@ -133,7 +109,6 @@ impl Drop for TrayController {
 struct TrayWindowContext {
     ctx: egui::Context,
     action_tx: Sender<TrayAction>,
-    hotkeys_enabled: Arc<AtomicBool>,
     force_exit: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
     main_hwnd: Arc<AtomicUsize>,
@@ -266,33 +241,6 @@ unsafe fn create_tray_icon() -> Option<HICON> {
     hicon
 }
 
-/// 註冊或註銷系統全域快捷鍵（`Ctrl + Alt + M / H / Up / Down / 0`）
-unsafe fn register_all_hotkeys(hwnd: HWND) {
-    let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
-    unsafe {
-        let _ = RegisterHotKey(hwnd, HK_TOGGLE_AWAY, mods, VK_M.0 as u32);
-        let _ = RegisterHotKey(hwnd, HK_TILT_UP, mods, VK_UP.0 as u32);
-        let _ = RegisterHotKey(hwnd, HK_TILT_DOWN, mods, VK_DOWN.0 as u32);
-        let _ = RegisterHotKey(hwnd, HK_TILT_ZERO, mods, b'0' as u32);
-        let _ = RegisterHotKey(hwnd, HK_SHOW_HIDE, mods, VK_H.0 as u32);
-    }
-}
-
-/// 解除所有全域快捷鍵註冊
-unsafe fn unregister_all_hotkeys(hwnd: HWND) {
-    for id in [
-        HK_TOGGLE_AWAY,
-        HK_TILT_UP,
-        HK_TILT_DOWN,
-        HK_TILT_ZERO,
-        HK_SHOW_HIDE,
-    ] {
-        unsafe {
-            let _ = UnregisterHotKey(hwnd, id);
-        }
-    }
-}
-
 /// 顯示系統匣右鍵功能選單
 unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayWindowContext) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
@@ -300,13 +248,13 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayWindowContext) {
     };
 
     let items: &[(Option<(usize, &str)>, bool)] = &[
-        (Some((MENU_SHOW_HIDE, "顯示 / 隱藏主視窗 (Ctrl+Alt+H)")), false),
-        (Some((MENU_TOGGLE_AWAY, "切換暫離圖卡遮罩 (Ctrl+Alt+M)")), false),
+        (Some((MENU_SHOW_HIDE, "顯示 / 隱藏主視窗")), false),
+        (Some((MENU_TOGGLE_AWAY, "切換暫離圖卡遮罩")), false),
         (Some((MENU_TOGGLE_VCAM, "啟動 / 停止虛擬鏡頭")), false),
         (None, true),
-        (Some((MENU_TILT_UP, "Kinect 上抬 +2° (Ctrl+Alt+↑)")), false),
-        (Some((MENU_TILT_DOWN, "Kinect 壓低 -2° (Ctrl+Alt+↓)")), false),
-        (Some((MENU_TILT_ZERO, "Kinect 歸零 0° (Ctrl+Alt+0)")), false),
+        (Some((MENU_TILT_UP, "Kinect 上抬 +2°")), false),
+        (Some((MENU_TILT_DOWN, "Kinect 壓低 -2°")), false),
+        (Some((MENU_TILT_ZERO, "Kinect 歸零 0°")), false),
         (None, true),
         (Some((MENU_EXIT_APP, "完全結束 Kinect 360 Studio")), false),
     ];
@@ -342,11 +290,10 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayWindowContext) {
     ctx.ctx.request_repaint();
 }
 
-/// 執行系統匣與全域快捷鍵的 Win32 訊息迴圈
+/// 執行系統匣的 Win32 訊息迴圈
 fn run_tray_message_loop(
     ctx: egui::Context,
     action_tx: Sender<TrayAction>,
-    hotkeys_enabled: Arc<AtomicBool>,
     force_exit: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
     main_hwnd: Arc<AtomicUsize>,
@@ -368,7 +315,6 @@ fn run_tray_message_loop(
     let wnd_ctx = Box::new(TrayWindowContext {
         ctx: ctx.clone(),
         action_tx,
-        hotkeys_enabled,
         force_exit,
         window_visible,
         main_hwnd,
@@ -432,7 +378,6 @@ fn run_tray_message_loop(
 
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        register_all_hotkeys(hwnd);
     }
 
     let _ = hwnd_tx.send(hwnd.0 as usize);
@@ -443,7 +388,6 @@ fn run_tray_message_loop(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        unregister_all_hotkeys(hwnd);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         if owns_icon {
             if let Some(ic) = hicon {
@@ -526,29 +470,6 @@ unsafe extern "system" fn tray_wnd_proc(
                     } else {
                         let _ = ctx.action_tx.send(act);
                         ctx.ctx.request_repaint();
-                    }
-                }
-            }
-            LRESULT(0)
-        }
-        WM_HOTKEY => {
-            if let Some(ctx) = ctx_opt {
-                if ctx.hotkeys_enabled.load(Ordering::Relaxed) {
-                    let action = match wparam.0 as i32 {
-                        HK_TOGGLE_AWAY => Some(TrayAction::ToggleAwayMask),
-                        HK_TILT_UP => Some(TrayAction::TiltDelta(2)),
-                        HK_TILT_DOWN => Some(TrayAction::TiltDelta(-2)),
-                        HK_TILT_ZERO => Some(TrayAction::TiltZero),
-                        HK_SHOW_HIDE => Some(TrayAction::ToggleWindow),
-                        _ => None,
-                    };
-                    if let Some(act) = action {
-                        if act == TrayAction::ToggleWindow {
-                            dispatch_tray_toggle_window(ctx);
-                        } else {
-                            let _ = ctx.action_tx.send(act);
-                            ctx.ctx.request_repaint();
-                        }
                     }
                 }
             }
