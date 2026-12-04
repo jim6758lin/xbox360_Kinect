@@ -2182,40 +2182,82 @@ fn draw_particle_sprite(
     }
 }
 
-/// 沿著人物肩膀與頭部輪廓疊加「熊熊火焰鬥氣」燃燒特效
+/// 計算由下而上竄升的對稱火舌強度（消除左右橫移感，保留劇烈上升氣流）
+#[inline]
+fn compute_upward_flame_intensity(xf: f32, yf: f32, t: f32, prox: f32, master: f32) -> f32 {
+    // 透過左右對稱波形相加以抵銷橫向漂移，僅保留垂直「由下而上」的上升相位（yf * k + t）
+    let sway = (yf * 0.042 + t * 0.72).sin() * 7.5;
+    let sx = xf + sway;
+    let up1 = ((sx * 0.085 + yf * 0.062 + t * 1.15).sin()
+        + (-sx * 0.085 + yf * 0.062 + t * 1.15).sin())
+        * 0.25
+        + 0.5;
+    let up2 = ((sx * 0.19 + yf * 0.115 + t * 1.85).cos()
+        + (-sx * 0.19 + yf * 0.115 + t * 1.85).cos())
+        * 0.25
+        + 0.5;
+    // 高頻細火舌：隨高度尖銳拉伸（垂直頻率較低、水平頻率較高）
+    let tongues = ((sx * 0.31 + yf * 0.048 + t * 2.35).sin()
+        + (-sx * 0.31 + yf * 0.048 + t * 2.35).sin())
+        * 0.25
+        + 0.5;
+    let flicker = (up1 * 0.45 + up2 * 0.35 + tongues.powf(1.6) * 0.40).clamp(0.0, 1.25);
+    (prox * (0.42 + 1.05 * flicker) * master).clamp(0.0, 1.0)
+}
+
+/// 連續平滑火焰色階（深紅暗燼 → 熾烈橘紅 → 金黃 → 爆燃白金核心）
+#[inline]
+fn flame_color_gradient(heat: f32) -> (f32, f32, f32) {
+    let h = heat.clamp(0.0, 1.0);
+    if h < 0.28 {
+        let u = h / 0.28;
+        (165.0 + 75.0 * u, 12.0 + 28.0 * u, 2.0 + 4.0 * u)
+    } else if h < 0.58 {
+        let u = (h - 0.28) / 0.30;
+        (240.0 + 15.0 * u, 40.0 + 108.0 * u, 6.0 + 16.0 * u)
+    } else if h < 0.84 {
+        let u = (h - 0.58) / 0.26;
+        (255.0, 148.0 + 78.0 * u, 22.0 + 78.0 * u)
+    } else {
+        let u = (h - 0.84) / 0.16;
+        (255.0, 226.0 + 29.0 * u, 100.0 + 135.0 * u)
+    }
+}
+
+/// 沿著人物肩膀與頭部輪廓疊加「熊熊火焰鬥氣」燃燒特效（由下而上氣流＋平滑誇張火色漸層）
 fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime: f32) {
-    let fade_in = (age / 0.35).clamp(0.0, 1.0);
+    let fade_in = (age / 0.32).clamp(0.0, 1.0);
     let fade_out = ((lifetime - age) / 0.60).clamp(0.0, 1.0);
     let master = fade_in * fade_out;
     if master <= 0.01 {
         return;
     }
 
-    let t = age * 13.5;
+    let t = age * 14.0;
     if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
-        // 透過多層向上／斜向採樣前景遮罩，在人物頭部與肩膀外側形成高達 120px 的誇張爆燃火焰鬥氣
+        // 透過多層向下採樣前景遮罩，在人物頭部與肩膀上方形成高達 136px 的由下而上爆燃火焰鬥氣
         const OFFSETS: &[(i32, i32, f32)] = &[
             (0, 6, 1.00),
             (0, 14, 0.96),
-            (0, 24, 0.90),
-            (0, 36, 0.84),
-            (0, 50, 0.76),
-            (0, 66, 0.66),
-            (0, 84, 0.54),
-            (0, 102, 0.42),
-            (0, 120, 0.30),
-            (-8, 12, 0.90),
-            (8, 12, 0.90),
-            (-16, 26, 0.78),
-            (16, 26, 0.78),
-            (-24, 44, 0.64),
-            (24, 44, 0.64),
-            (-32, 68, 0.48),
-            (32, 68, 0.48),
-            (-20, 92, 0.36),
-            (20, 92, 0.36),
-            (-36, 108, 0.26),
-            (36, 108, 0.26),
+            (0, 24, 0.92),
+            (0, 38, 0.86),
+            (0, 54, 0.78),
+            (0, 72, 0.68),
+            (0, 92, 0.56),
+            (0, 114, 0.42),
+            (0, 136, 0.28),
+            (-8, 14, 0.90),
+            (8, 14, 0.90),
+            (-16, 28, 0.78),
+            (16, 28, 0.78),
+            (-24, 48, 0.64),
+            (24, 48, 0.64),
+            (-30, 74, 0.48),
+            (30, 74, 0.48),
+            (-18, 102, 0.36),
+            (18, 102, 0.36),
+            (-32, 120, 0.24),
+            (32, 120, 0.24),
         ];
 
         for y in 0..VCAM_HEIGHT {
@@ -2241,37 +2283,21 @@ fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime
                     continue;
                 }
 
-                // 動態上升火舌波形擾動（多頻率尖銳火舌＋向上竄升氣流）
-                let xf = x as f32;
-                let yf = y as f32;
-                let w1 = (xf * 0.075 + yf * 0.048 + t).sin() * 0.5 + 0.5;
-                let w2 = (xf * 0.16 - yf * 0.11 + t * 1.55).cos() * 0.5 + 0.5;
-                let w3 = ((xf * 0.28 + yf * 0.07 + t * 2.1).sin() * 0.5 + 0.5).powf(1.5);
-                let flame =
-                    (max_prox * (0.55 + 0.95 * (w1 * 0.55 + w2 * 0.45) + 0.35 * w3) * master)
-                        .clamp(0.0, 1.0);
+                let flame = compute_upward_flame_intensity(x as f32, y as f32, t, max_prox, master);
                 if flame <= 0.03 {
                     continue;
                 }
 
-                // 由外深紅橘 → 中金橘 → 內熾白金核心漸層
-                let (fr, fg, fb) = if flame > 0.68 {
-                    (255.0, 246.0, 175.0)
-                } else if flame > 0.34 {
-                    (255.0, 152.0, 20.0)
-                } else {
-                    (238.0, 42.0, 6.0)
-                };
-
+                let (fr, fg, fb) = flame_color_gradient(flame);
                 let idx = (row_off + x) * 4;
-                rgba[idx] = (rgba[idx] as f32 + fr * flame * 1.05).min(255.0) as u8;
-                rgba[idx + 1] = (rgba[idx + 1] as f32 + fg * flame * 0.95).min(255.0) as u8;
-                rgba[idx + 2] = (rgba[idx + 2] as f32 + fb * flame * 0.85).min(255.0) as u8;
+                rgba[idx] = (rgba[idx] as f32 + fr * flame * 1.15).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + fg * flame * 1.02).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 + fb * flame * 0.90).min(255.0) as u8;
                 rgba[idx + 3] = 255;
             }
         }
     } else {
-        // 無去背遮罩時的備援鬥氣效果（全高向上竄升的誇張火焰氣柱光環）
+        // 無去背遮罩時的備援鬥氣效果（全高由下而上竄升的誇張火焰氣柱光環）
         let cx = VCAM_WIDTH as f32 * 0.5;
         let cy = VCAM_HEIGHT as f32 * 0.66;
         for y in 0..VCAM_HEIGHT {
@@ -2279,17 +2305,19 @@ fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime
                 let nx = (x as f32 - cx) / 185.0;
                 let ny = (y as f32 - cy) / 260.0;
                 let r = (nx * nx + ny * ny).sqrt();
-                if !(0.68..=1.32).contains(&r) {
+                if !(0.66..=1.36).contains(&r) {
                     continue;
                 }
-                let band = (1.0 - ((r - 1.0).abs() / 0.32)).clamp(0.0, 1.0);
-                let w1 = (x as f32 * 0.08 + y as f32 * 0.06 + t).sin() * 0.5 + 0.5;
-                let w2 = (x as f32 * 0.19 - y as f32 * 0.11 + t * 1.5).cos() * 0.5 + 0.5;
-                let flame = (band * (0.58 + 0.85 * w1 * w2) * master).clamp(0.0, 1.0);
+                let band = (1.0 - ((r - 1.0).abs() / 0.35)).clamp(0.0, 1.0);
+                let flame = compute_upward_flame_intensity(x as f32, y as f32, t, band, master);
+                if flame <= 0.03 {
+                    continue;
+                }
+                let (fr, fg, fb) = flame_color_gradient(flame);
                 let idx = (y * VCAM_WIDTH + x) * 4;
-                rgba[idx] = (rgba[idx] as f32 + 255.0 * flame * 0.95).min(255.0) as u8;
-                rgba[idx + 1] = (rgba[idx + 1] as f32 + 145.0 * flame * 0.88).min(255.0) as u8;
-                rgba[idx + 2] = (rgba[idx + 2] as f32 + 24.0 * flame * 0.78).min(255.0) as u8;
+                rgba[idx] = (rgba[idx] as f32 + fr * flame * 1.10).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 + fg * flame * 0.98).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 + fb * flame * 0.85).min(255.0) as u8;
             }
         }
     }
