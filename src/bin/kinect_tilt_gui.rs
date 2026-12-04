@@ -308,7 +308,7 @@ fn acquire_single_instance_or_notify() -> Option<SingleInstanceGuard> {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
             if let Ok(hwnd) = FindWindowW(
                 windows::core::PCWSTR::null(),
-                w!("Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效"),
+                w!("My V_Studio — 通用虛擬鏡頭、手勢與即時特效"),
             ) {
                 if !hwnd.0.is_null() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -318,8 +318,8 @@ fn acquire_single_instance_or_notify() -> Option<SingleInstanceGuard> {
             }
             MessageBoxW(
                 None,
-                w!("Kinect 360 Studio 已經在執行中（可能已縮小至系統匣），已為您喚醒現有視窗，請勿重複啟動。"),
-                w!("Kinect 360 Studio"),
+                w!("My V_Studio 已經在執行中（可能已縮小至系統匣），已為您喚醒現有視窗，請勿重複啟動。"),
+                w!("My V_Studio"),
                 MB_OK | MB_ICONINFORMATION,
             );
         }
@@ -343,7 +343,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效")
+            .with_title("My V_Studio — 通用虛擬鏡頭、手勢與即時特效")
             .with_icon(Arc::new(icon_data))
             .with_inner_size([1220.0, 740.0])
             .with_min_inner_size([960.0, 620.0]),
@@ -1288,6 +1288,14 @@ fn spawn_capture_worker(
                             verified_left_palm = None;
                             verified_right_palm = None;
                             skeleton_overlay = SkeletonOverlayInput::default();
+                            // 即使手勢與虛擬角色皆未開啟，仍於偶數幀估測頭部座標以維持即時臉部表情辨識
+                            if frame_seq_counter % 2 == 0
+                                && ai_engine.has_pose()
+                                && ai_engine.has_face_landmarks()
+                            {
+                                let mirror = mirror_flag.load(Ordering::Relaxed);
+                                let _ = ai_engine.estimate_skeleton(&local_rgba, mirror);
+                            }
                         }
                     }
 
@@ -1505,12 +1513,11 @@ fn spawn_capture_worker(
                         }
 
                         st.ai_face_expression = if let Some(fe) = latest_face_expr.as_ref() {
-                            format!(
-                                "{} (微笑:{:.2} 張嘴:{:.2} 挑眉:{:.2})",
-                                fe.expression_name, fe.smile_ratio, fe.mouth_open, fe.brow_raise
-                            )
+                            format!("🎭 {}", fe.expression_name)
+                        } else if ai_engine.has_face_landmarks() {
+                            "🎭 等待偵測臉部...".to_string()
                         } else {
-                            String::new()
+                            "🎭 未載入臉部模型".to_string()
                         };
                     }
                     ctx.request_repaint();
@@ -1913,7 +1920,7 @@ impl KinectTiltApp {
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
         self.window_visible.store(visible, Ordering::SeqCst);
         if self.main_hwnd.load(Ordering::SeqCst) == 0 {
-            let title: Vec<u16> = "Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效\0"
+            let title: Vec<u16> = "My V_Studio — 通用虛擬鏡頭、手勢與即時特效\0"
                 .encode_utf16()
                 .collect();
             if let Ok(hwnd) = unsafe {
@@ -2597,7 +2604,7 @@ impl KinectTiltApp {
                         );
                         if !ai_face_expr.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!("｜ {}", ai_face_expr))
+                                egui::RichText::new(ai_face_expr)
                                     .size(12.0)
                                     .strong()
                                     .color(egui::Color32::from_rgb(244, 114, 182)),

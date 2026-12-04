@@ -38,9 +38,6 @@ const WM_TRAY_EXIT: u32 = WM_APP + 2;
 const MENU_SHOW_HIDE: usize = 1001;
 const MENU_TOGGLE_AWAY: usize = 1002;
 const MENU_TOGGLE_VCAM: usize = 1003;
-const MENU_TILT_UP: usize = 1004;
-const MENU_TILT_DOWN: usize = 1005;
-const MENU_TILT_ZERO: usize = 1006;
 const MENU_EXIT_APP: usize = 1007;
 
 /// 由系統匣選單觸發的事件
@@ -120,7 +117,7 @@ fn resolve_main_hwnd(main_hwnd: &AtomicUsize) -> Option<HWND> {
     if cached != 0 {
         return Some(HWND(cached as *mut _));
     }
-    let title = to_wide_null("Kinect 360 Studio — 通用虛擬鏡頭、手勢與即時特效");
+    let title = to_wide_null("My V_Studio — 通用虛擬鏡頭、手勢與即時特效");
     let found = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }.ok()?;
     if !found.0.is_null() {
         main_hwnd.store(found.0 as usize, Ordering::SeqCst);
@@ -252,11 +249,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, ctx: &TrayWindowContext) {
         (Some((MENU_TOGGLE_AWAY, "切換暫離圖卡遮罩")), false),
         (Some((MENU_TOGGLE_VCAM, "啟動 / 停止虛擬鏡頭")), false),
         (None, true),
-        (Some((MENU_TILT_UP, "Kinect 上抬 +2°")), false),
-        (Some((MENU_TILT_DOWN, "Kinect 壓低 -2°")), false),
-        (Some((MENU_TILT_ZERO, "Kinect 歸零 0°")), false),
-        (None, true),
-        (Some((MENU_EXIT_APP, "完全結束 Kinect 360 Studio")), false),
+        (Some((MENU_EXIT_APP, "完全結束 My V_Studio")), false),
     ];
 
     for (item, is_sep) in items {
@@ -371,7 +364,7 @@ fn run_tray_message_loop(
         hIcon: hicon.unwrap_or_default(),
         ..Default::default()
     };
-    let tip = "Kinect 360 Studio (左鍵顯示視窗 / 右鍵選單)";
+    let tip = "My V_Studio (左鍵顯示視窗 / 右鍵選單)";
     let tip_wide: Vec<u16> = tip.encode_utf16().collect();
     let copy_len = tip_wide.len().min(nid.szTip.len() - 1);
     nid.szTip[..copy_len].copy_from_slice(&tip_wide[..copy_len]);
@@ -438,9 +431,6 @@ unsafe extern "system" fn tray_wnd_proc(
                     MENU_SHOW_HIDE => Some(TrayAction::ToggleWindow),
                     MENU_TOGGLE_AWAY => Some(TrayAction::ToggleAwayMask),
                     MENU_TOGGLE_VCAM => Some(TrayAction::ToggleVirtualCam),
-                    MENU_TILT_UP => Some(TrayAction::TiltDelta(2)),
-                    MENU_TILT_DOWN => Some(TrayAction::TiltDelta(-2)),
-                    MENU_TILT_ZERO => Some(TrayAction::TiltZero),
                     MENU_EXIT_APP => Some(TrayAction::ExitApp),
                     _ => None,
                 };
