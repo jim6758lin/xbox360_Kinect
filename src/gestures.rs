@@ -1447,11 +1447,11 @@ impl ParticleSystem {
                         draw_basketball(rgba, pos.0, pos.1, 50.0, *spin, 1.0);
                     }
 
-                    // 投出後過 2 秒，右上後方浮現籃球架並讓球由畫面上方落下空心入網
+                    // 投出後過 2 秒，於網格 2 號靠右下位置浮現籃球架並讓球由畫面上方落下空心入網
                     if *age >= 2.0 {
                         next_state = Some(BasketballPhase::HoopAndSwish {
                             hoop_age: 0.0,
-                            ball_pos: (516.0, -34.0),
+                            ball_pos: (382.0, -34.0),
                             ball_vy: 140.0,
                             spin: 0.0,
                             swished: false,
@@ -1472,8 +1472,8 @@ impl ParticleSystem {
                     ball_pos.1 += *ball_vy * dt;
                     *spin += dt * 7.5;
 
-                    let rim_x = 516.0_f32;
-                    let rim_y = 198.0_f32;
+                    let rim_x = 382.0_f32;
+                    let rim_y = 132.0_f32;
                     if !*swished && ball_pos.1 >= rim_y {
                         *swished = true;
                         *swish_age = 0.0;
