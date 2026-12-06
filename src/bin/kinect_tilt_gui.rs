@@ -1443,7 +1443,8 @@ fn spawn_capture_worker(
                             effects.kinect_depth_max_mm,
                             mirror,
                             &mut depth_mask_buf,
-                        ) {
+                        ) && depth_mask_buf.iter().filter(|&&m| m >= 135).take(64).count() >= 64
+                        {
                             has_hw_fg_mask = true;
                             if effects.virtual_bg != VirtualBgMode::Off && effects.use_kinect_depth_bg
                             {

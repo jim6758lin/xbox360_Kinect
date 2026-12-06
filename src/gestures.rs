@@ -2277,6 +2277,7 @@ fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime
     }
 
     let t = age * 14.0;
+    let mut drew_mask_flame = false;
     if let Some(mask) = fg_mask.filter(|m| m.len() == VCAM_WIDTH * VCAM_HEIGHT) {
         // 透過多層向下採樣前景遮罩，在人物頭部與肩膀上方形成高達 136px 的由下而上爆燃火焰鬥氣
         const OFFSETS: &[(i32, i32, f32)] = &[
@@ -2331,16 +2332,20 @@ fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime
                     continue;
                 }
 
+                drew_mask_flame = true;
                 let (fr, fg, fb) = flame_color_gradient(flame);
+                let blend = (flame * 0.72).clamp(0.0, 0.85);
+                let inv = 1.0 - blend;
                 let idx = (row_off + x) * 4;
-                rgba[idx] = (rgba[idx] as f32 + fr * flame * 1.15).min(255.0) as u8;
-                rgba[idx + 1] = (rgba[idx + 1] as f32 + fg * flame * 1.02).min(255.0) as u8;
-                rgba[idx + 2] = (rgba[idx + 2] as f32 + fb * flame * 0.90).min(255.0) as u8;
+                rgba[idx] = (rgba[idx] as f32 * inv + fr * blend + fr * flame * 0.45).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 * inv + fg * blend + fg * flame * 0.35).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 * inv + fb * blend + fb * flame * 0.25).min(255.0) as u8;
                 rgba[idx + 3] = 255;
             }
         }
-    } else {
-        // 無去背遮罩時的備援鬥氣效果（全高由下而上竄升的誇張火焰氣柱光環）
+    }
+    if !drew_mask_flame {
+        // 無去背遮罩或遮罩為空時的備援鬥氣效果（全高由下而上竄升的誇張火焰氣柱光環）
         let cx = VCAM_WIDTH as f32 * 0.5;
         let cy = VCAM_HEIGHT as f32 * 0.66;
         for y in 0..VCAM_HEIGHT {
@@ -2357,10 +2362,12 @@ fn render_flame_aura(rgba: &mut [u8], fg_mask: Option<&[u8]>, age: f32, lifetime
                     continue;
                 }
                 let (fr, fg, fb) = flame_color_gradient(flame);
+                let blend = (flame * 0.72).clamp(0.0, 0.85);
+                let inv = 1.0 - blend;
                 let idx = (y * VCAM_WIDTH + x) * 4;
-                rgba[idx] = (rgba[idx] as f32 + fr * flame * 1.10).min(255.0) as u8;
-                rgba[idx + 1] = (rgba[idx + 1] as f32 + fg * flame * 0.98).min(255.0) as u8;
-                rgba[idx + 2] = (rgba[idx + 2] as f32 + fb * flame * 0.85).min(255.0) as u8;
+                rgba[idx] = (rgba[idx] as f32 * inv + fr * blend + fr * flame * 0.42).min(255.0) as u8;
+                rgba[idx + 1] = (rgba[idx + 1] as f32 * inv + fg * blend + fg * flame * 0.32).min(255.0) as u8;
+                rgba[idx + 2] = (rgba[idx + 2] as f32 * inv + fb * blend + fb * flame * 0.22).min(255.0) as u8;
             }
         }
     }
