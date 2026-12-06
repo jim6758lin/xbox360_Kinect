@@ -1503,11 +1503,19 @@ fn spawn_capture_worker(
                     }
 
                     frame_seq_counter = frame_seq_counter.wrapping_add(1);
-                    if is_webcam {
+                    let kinect_has_skel = !is_webcam
+                        && last_kinect_skel
+                            .as_ref()
+                            .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(350));
+                    let use_ai_vision = is_webcam || !kinect_has_skel;
+                    if use_ai_vision {
                         let need_pose = gestures.enabled || avatar.enabled;
                         if need_pose && ai_engine.has_pose() {
                             let mirror = mirror_flag.load(Ordering::Relaxed);
                             latest_ai_skeleton = ai_engine.estimate_skeleton(&local_rgba, mirror);
+                            if !is_webcam {
+                                latest_kinect_avatar_pose = ai_engine.latest_avatar_pose();
+                            }
                             if let Some(skel) = latest_ai_skeleton.as_ref() {
                                 latest_arm_pose = Some(classify_arm_poses(skel));
                                 let rh_px = project_joint_to_color_px(skel.hand_right, mirror);
@@ -1584,6 +1592,9 @@ fn spawn_capture_worker(
                             {
                                 let mirror = mirror_flag.load(Ordering::Relaxed);
                                 let _ = ai_engine.estimate_skeleton(&local_rgba, mirror);
+                                if !is_webcam {
+                                    latest_kinect_avatar_pose = ai_engine.latest_avatar_pose();
+                                }
                             }
                         }
                     }
@@ -1929,15 +1940,22 @@ fn spawn_capture_worker(
                         &mut skeleton_overlay,
                     );
                 } else {
-                    latest_arm_pose = None;
-                    skeleton_overlay = SkeletonOverlayInput::default();
-                    // 依實際原因輸出診斷文字（狀態列會顯示，便於現場排除為何偵測不到骨架）
-                    kinect_skel_diag = Some(if !s.skeleton_tracking_enabled() {
-                        "Kinect 骨架追蹤未啟用（初始化退回純彩色，可能被其他程式佔用）".to_string()
+                    // Kinect 深度骨架未鎖定（例如近距離坐姿 < 0.8m 僅露上半身）時，
+                    // 若已自動切換 AI 彩色骨架／手部模型則保留其追蹤結果，不清空狀態
+                    let ai_fallback_active = (gestures.enabled || avatar.enabled) && ai_engine.has_pose();
+                    if !ai_fallback_active {
+                        latest_arm_pose = None;
+                        skeleton_overlay = SkeletonOverlayInput::default();
+                        kinect_skel_diag = Some(if !s.skeleton_tracking_enabled() {
+                            "Kinect 骨架追蹤未啟用（初始化退回純彩色，可能被其他程式佔用）".to_string()
+                        } else {
+                            "Kinect 已啟用骨架追蹤但未偵測到玩家（請退到 0.8~3.5m、頭肩入鏡）"
+                                .to_string()
+                        });
                     } else {
-                        "Kinect 已啟用骨架追蹤但未偵測到玩家（請退到 0.8~3.5m、頭肩入鏡）"
-                            .to_string()
-                    });
+                        kinect_skel_diag =
+                            Some("Kinect 近距／坐姿未鎖定深度骨架，已自動切換 AI 彩色模型".to_string());
+                    }
                 }
 
                 // 2. 處理自動追焦仰角 (Auto-Tilt)
