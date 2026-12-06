@@ -23,8 +23,9 @@ use kinect_tilt::effects::{
 };
 use kinect_tilt::gestures::{
     CustomPose, CustomSystemEvent, GestureAction, GestureRecognizer, GestureSettings,
-    GridHandTarget, GridSecondaryHandTarget, GridZoneRule, ParticleKind, ParticleSystem,
-    SkeletonOverlayInput, extract_pose_feature, grid_cell_b_label, launch_custom_system_event,
+    GridConditionFilter, GridHandTarget, GridLiveContext, GridSecondaryHandTarget, GridZoneRule,
+    ParticleKind, ParticleSystem, SkeletonOverlayInput, extract_pose_feature,
+    format_grid_rule_desc, grid_cell_b_label, launch_custom_system_event,
     project_joint_to_color_px, project_palm_to_color_px, trigger_system_key_action,
 };
 use kinect_tilt::kinect::{
@@ -920,6 +921,7 @@ fn update_partial_hand_tracking_and_triggers(
     shared: &Arc<Mutex<SharedState>>,
     ctx: &egui::Context,
     latest_head_x: f32,
+    live_grid_ctx: GridLiveContext<'_>,
     skeleton_overlay: &mut SkeletonOverlayInput,
 ) {
     // 模型驗證後的掌心優先；單手暫時失效時個別退回骨架手腕座標，避免另一手跟著失效
@@ -942,7 +944,8 @@ fn update_partial_hand_tracking_and_triggers(
         return;
     }
 
-    let triggered = recognizer.update_grid_rules(left_palm_px, right_palm_px, gestures);
+    let triggered =
+        recognizer.update_grid_rules(left_palm_px, right_palm_px, live_grid_ctx, gestures);
     dispatch_triggered_gestures(
         triggered,
         0.0,
@@ -972,6 +975,7 @@ fn update_skeleton_tracking_and_triggers(
     shared: &Arc<Mutex<SharedState>>,
     ctx: &egui::Context,
     latest_head_x: &mut f32,
+    live_grid_ctx: GridLiveContext<'_>,
     skeleton_overlay: &mut SkeletonOverlayInput,
 ) {
     *latest_head_x = project_joint_to_color_px(skel.head, mirror)
@@ -1016,7 +1020,8 @@ fn update_skeleton_tracking_and_triggers(
     }
 
     let (left_elbow_deg, right_elbow_deg) = compute_elbow_angles_deg(skel);
-    let mut triggered = recognizer.update_grid_rules(left_palm_px, right_palm_px, gestures);
+    let mut triggered =
+        recognizer.update_grid_rules(left_palm_px, right_palm_px, live_grid_ctx, gestures);
     if triggered.is_empty() {
         triggered = recognizer.update(skel, gestures);
     }
@@ -1536,6 +1541,11 @@ fn spawn_capture_worker(
                                     &mut left_hand,
                                     &mut right_hand,
                                 );
+                                let live_grid_ctx = GridLiveContext {
+                                    left_gesture: left_hand.analysis.as_ref().map(|h| h.gesture_name),
+                                    right_gesture: right_hand.analysis.as_ref().map(|h| h.gesture_name),
+                                    face_expr: latest_face_expr.as_ref().map(|fe| fe.expression_name),
+                                };
                                 update_skeleton_tracking_and_triggers(
                                     skel,
                                     mirror,
@@ -1548,6 +1558,7 @@ fn spawn_capture_worker(
                                     &shared,
                                     &ctx,
                                     &mut latest_head_x,
+                                    live_grid_ctx,
                                     &mut skeleton_overlay,
                                 );
                             } else {
@@ -1565,6 +1576,11 @@ fn spawn_capture_worker(
                                     &mut left_hand,
                                     &mut right_hand,
                                 );
+                                let live_grid_ctx = GridLiveContext {
+                                    left_gesture: left_hand.analysis.as_ref().map(|h| h.gesture_name),
+                                    right_gesture: right_hand.analysis.as_ref().map(|h| h.gesture_name),
+                                    face_expr: latest_face_expr.as_ref().map(|fe| fe.expression_name),
+                                };
                                 update_partial_hand_tracking_and_triggers(
                                     pose.hand_left_px,
                                     pose.hand_right_px,
@@ -1578,6 +1594,7 @@ fn spawn_capture_worker(
                                     &shared,
                                     &ctx,
                                     latest_head_x,
+                                    live_grid_ctx,
                                     &mut skeleton_overlay,
                                 );
                             }
@@ -1928,6 +1945,11 @@ fn spawn_capture_worker(
                         &mut left_hand,
                         &mut right_hand,
                     );
+                    let live_grid_ctx = GridLiveContext {
+                        left_gesture: left_hand.analysis.as_ref().map(|h| h.gesture_name),
+                        right_gesture: right_hand.analysis.as_ref().map(|h| h.gesture_name),
+                        face_expr: latest_face_expr.as_ref().map(|fe| fe.expression_name),
+                    };
                     update_skeleton_tracking_and_triggers(
                         skel,
                         mirror,
@@ -1940,6 +1962,7 @@ fn spawn_capture_worker(
                         &shared,
                         &ctx,
                         &mut latest_head_x,
+                        live_grid_ctx,
                         &mut skeleton_overlay,
                     );
                 } else {
@@ -2163,9 +2186,11 @@ struct KinectTiltApp {
     pose_record_deadline: Option<Instant>,
     new_grid_cell: u8,
     new_grid_hand: GridHandTarget,
+    new_grid_filter: GridConditionFilter,
     new_grid_use_and: bool,
     new_grid_cell_b: u8,
     new_grid_hand_b: GridSecondaryHandTarget,
+    new_grid_filter_b: GridConditionFilter,
     new_grid_hold_secs: f32,
     new_grid_action: GestureAction,
     new_sys_event_name: String,
@@ -2241,9 +2266,11 @@ impl KinectTiltApp {
             pose_record_deadline: None,
             new_grid_cell: 1,
             new_grid_hand: GridHandTarget::RightHand,
+            new_grid_filter: GridConditionFilter::Any,
             new_grid_use_and: false,
             new_grid_cell_b: 9,
             new_grid_hand_b: GridSecondaryHandTarget::RightHand,
+            new_grid_filter_b: GridConditionFilter::Any,
             new_grid_hold_secs: 2.0,
             new_grid_action: GestureAction::Particles(ParticleKind::Heart),
             new_sys_event_name: "開啟計算機".to_string(),
@@ -4287,9 +4314,10 @@ impl KinectTiltApp {
                     ui.horizontal(|ui| {
                         ui.label("格子(A)：");
                         egui::ComboBox::from_id_salt("grid_rule_cell")
-                            .width(54.0)
-                            .selected_text(format!("格 {}", self.new_grid_cell))
+                            .width(72.0)
+                            .selected_text(grid_cell_b_label(self.new_grid_cell))
                             .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.new_grid_cell, 0, "全部格子");
                                 for c in 1..=9u8 {
                                     ui.selectable_value(
                                         &mut self.new_grid_cell,
@@ -4301,7 +4329,7 @@ impl KinectTiltApp {
 
                         ui.label("手部(A)：");
                         egui::ComboBox::from_id_salt("grid_rule_hand")
-                            .width(108.0)
+                            .width(102.0)
                             .selected_text(self.new_grid_hand.label())
                             .show_ui(ui, |ui| {
                                 for &(h, lbl) in GridHandTarget::all_with_labels() {
@@ -4309,8 +4337,17 @@ impl KinectTiltApp {
                                 }
                             });
 
+                        egui::ComboBox::from_id_salt("grid_rule_filter_a")
+                            .width(106.0)
+                            .selected_text(self.new_grid_filter.label())
+                            .show_ui(ui, |ui| {
+                                for &(f, lbl) in GridConditionFilter::all_with_labels() {
+                                    ui.selectable_value(&mut self.new_grid_filter, f, lbl);
+                                }
+                            });
+
                         egui::ComboBox::from_id_salt("grid_rule_use_and")
-                            .width(68.0)
+                            .width(64.0)
                             .selected_text(if self.new_grid_use_and { "且" } else { "即觸發" })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut self.new_grid_use_and, false, "即觸發");
@@ -4322,7 +4359,7 @@ impl KinectTiltApp {
                         ui.horizontal(|ui| {
                             ui.label("格子(B)：");
                             egui::ComboBox::from_id_salt("grid_rule_cell_b")
-                                .width(78.0)
+                                .width(72.0)
                                 .selected_text(grid_cell_b_label(self.new_grid_cell_b))
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(
@@ -4341,11 +4378,20 @@ impl KinectTiltApp {
 
                             ui.label("手部(B)：");
                             egui::ComboBox::from_id_salt("grid_rule_hand_b")
-                                .width(108.0)
+                                .width(102.0)
                                 .selected_text(self.new_grid_hand_b.label())
                                 .show_ui(ui, |ui| {
                                     for &(h, lbl) in GridSecondaryHandTarget::all_with_labels() {
                                         ui.selectable_value(&mut self.new_grid_hand_b, h, lbl);
+                                    }
+                                });
+
+                            egui::ComboBox::from_id_salt("grid_rule_filter_b")
+                                .width(106.0)
+                                .selected_text(self.new_grid_filter_b.label())
+                                .show_ui(ui, |ui| {
+                                    for &(f, lbl) in GridConditionFilter::all_with_labels() {
+                                        ui.selectable_value(&mut self.new_grid_filter_b, f, lbl);
                                     }
                                 });
                         });
@@ -4420,23 +4466,15 @@ impl KinectTiltApp {
                         let rule = GridZoneRule {
                             cell: self.new_grid_cell,
                             hand: self.new_grid_hand,
+                            filter_a: self.new_grid_filter,
                             use_and: self.new_grid_use_and,
                             cell_b: self.new_grid_cell_b,
                             hand_b: self.new_grid_hand_b,
+                            filter_b: self.new_grid_filter_b,
                             hold_secs: self.new_grid_hold_secs.clamp(0.0, 30.0),
                             action: self.new_grid_action,
                         };
-                        let rule_desc = if rule.use_and {
-                            format!(
-                                "格{}({}) 且 {}({})",
-                                rule.cell,
-                                rule.hand.label(),
-                                grid_cell_b_label(rule.cell_b),
-                                rule.hand_b.label()
-                            )
-                        } else {
-                            format!("格{}({})", rule.cell, rule.hand.label())
-                        };
+                        let rule_desc = format_grid_rule_desc(&rule);
                         let timing_desc = if rule.hold_secs <= 0.01 {
                             "立即觸發".to_string()
                         } else {
@@ -4464,25 +4502,12 @@ impl KinectTiltApp {
                                 format!("維持{:.1}秒", rule.hold_secs)
                             };
                             let action_lbl = rule.action.label_with_custom(&custom_events);
-                            let label = if rule.use_and {
-                                format!(
-                                    "格{} · {} 且 {} · {} [{}] → {}",
-                                    rule.cell,
-                                    rule.hand.label(),
-                                    grid_cell_b_label(rule.cell_b),
-                                    rule.hand_b.label(),
-                                    timing_tag,
-                                    action_lbl
-                                )
-                            } else {
-                                format!(
-                                    "格{} · {} [{}] → {}",
-                                    rule.cell,
-                                    rule.hand.label(),
-                                    timing_tag,
-                                    action_lbl
-                                )
-                            };
+                            let label = format!(
+                                "{} [{}] → {}",
+                                format_grid_rule_desc(rule),
+                                timing_tag,
+                                action_lbl
+                            );
                             ui.horizontal(|ui| {
                                 if ui.small_button("🗑 刪除").clicked() {
                                     del_grid_idx = Some(idx);

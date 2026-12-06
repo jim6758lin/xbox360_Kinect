@@ -216,17 +216,134 @@ pub fn grid_cell_b_label(cell_b: u8) -> String {
     }
 }
 
-/// 九宮格位置觸發規則（指定格子 A＋手部 A，可選「即觸發」或「且」格子 B＋手部 B，可自訂停留秒數）
+/// 九宮格規則的附加條件（手部靜態手勢或臉部表情過濾，預設「不限」）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GridConditionFilter {
+    #[default]
+    Any,
+    // --- 21 點手部靜態手勢 ---
+    Ok,
+    ThumbsUp,
+    ThumbsDown,
+    Fist,
+    OpenPalm,
+    Victory,
+    PointOne,
+    LoveIly,
+    Rock,
+    CallSix,
+    Three,
+    Four,
+    // --- 478 點臉部表情 ---
+    FaceSurprised,
+    FaceMouthOpen,
+    FaceEyesClosed,
+    FaceWinkLeft,
+    FaceWinkRight,
+    FaceSmile,
+    FaceBrowRaise,
+}
+
+impl GridConditionFilter {
+    /// 回傳所有附加條件選項與中文標籤（先列手勢、再列臉部表情）
+    pub fn all_with_labels() -> &'static [(GridConditionFilter, &'static str)] {
+        &[
+            (GridConditionFilter::Any, "不限"),
+            (GridConditionFilter::Ok, "👌 OK 手勢"),
+            (GridConditionFilter::ThumbsUp, "👍 比讚"),
+            (GridConditionFilter::ThumbsDown, "👎 倒讚"),
+            (GridConditionFilter::Fist, "✊ 握拳"),
+            (GridConditionFilter::OpenPalm, "🖐️ 張開手掌 (5)"),
+            (GridConditionFilter::Victory, "✌️ 剪刀手 (2)"),
+            (GridConditionFilter::PointOne, "☝️ 食指比 1"),
+            (GridConditionFilter::LoveIly, "🤟 愛你 (ILY)"),
+            (GridConditionFilter::Rock, "🤘 搖滾 (Rock)"),
+            (GridConditionFilter::CallSix, "🤙 打電話 (6)"),
+            (GridConditionFilter::Three, "3️⃣ 數字 3"),
+            (GridConditionFilter::Four, "4️⃣ 數字 4"),
+            (GridConditionFilter::FaceSurprised, "😮 驚訝張嘴"),
+            (GridConditionFilter::FaceMouthOpen, "😮 張嘴說話"),
+            (GridConditionFilter::FaceEyesClosed, "😌 閉眼 / 眨眼"),
+            (GridConditionFilter::FaceWinkLeft, "😉 左眼眨眼"),
+            (GridConditionFilter::FaceWinkRight, "😉 右眼眨眼"),
+            (GridConditionFilter::FaceSmile, "😄 開心微笑"),
+            (GridConditionFilter::FaceBrowRaise, "🤨 挑眉"),
+        ]
+    }
+
+    /// 取得顯示用中文名稱
+    pub fn label(&self) -> &'static str {
+        Self::all_with_labels()
+            .iter()
+            .find(|(f, _)| f == self)
+            .map(|(_, l)| *l)
+            .unwrap_or("不限")
+    }
+
+    /// 是否為臉部表情條件
+    pub fn is_face_expression(&self) -> bool {
+        matches!(
+            self,
+            GridConditionFilter::FaceSurprised
+                | GridConditionFilter::FaceMouthOpen
+                | GridConditionFilter::FaceEyesClosed
+                | GridConditionFilter::FaceWinkLeft
+                | GridConditionFilter::FaceWinkRight
+                | GridConditionFilter::FaceSmile
+                | GridConditionFilter::FaceBrowRaise
+        )
+    }
+
+    /// 對應 `ai_vision.rs` 輸出的原始手勢／表情名稱字串
+    fn expected_ai_name(&self) -> Option<&'static str> {
+        match self {
+            GridConditionFilter::Any => None,
+            GridConditionFilter::Ok => Some("👌 OK 手勢"),
+            GridConditionFilter::ThumbsUp => Some("👍 比讚 (Thumbs Up)"),
+            GridConditionFilter::ThumbsDown => Some("👎 倒讚 (Thumbs Down)"),
+            GridConditionFilter::Fist => Some("✊ 握拳 (Fist)"),
+            GridConditionFilter::OpenPalm => Some("🖐️ 張開手掌 (5)"),
+            GridConditionFilter::Victory => Some("✌️ 剪刀手 / 勝利 (2)"),
+            GridConditionFilter::PointOne => Some("☝️ 食指比 1"),
+            GridConditionFilter::LoveIly => Some("🤟 愛你 (ILY)"),
+            GridConditionFilter::Rock => Some("🤘 搖滾 (Rock)"),
+            GridConditionFilter::CallSix => Some("🤙 打電話 (6)"),
+            GridConditionFilter::Three => Some("3️⃣ 數字 3"),
+            GridConditionFilter::Four => Some("4️⃣ 數字 4"),
+            GridConditionFilter::FaceSurprised => Some("😮 驚訝張嘴"),
+            GridConditionFilter::FaceMouthOpen => Some("😮 張嘴說話"),
+            GridConditionFilter::FaceEyesClosed => Some("😌 閉眼 / 眨眼"),
+            GridConditionFilter::FaceWinkLeft => Some("😉 左眼眨眼 (Wink)"),
+            GridConditionFilter::FaceWinkRight => Some("😉 右眼眨眼 (Wink)"),
+            GridConditionFilter::FaceSmile => Some("😄 開心微笑"),
+            GridConditionFilter::FaceBrowRaise => Some("🤨 挑眉"),
+        }
+    }
+}
+
+/// 傳入九宮格規則評估的即時靜態手勢與臉部表情上下文
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GridLiveContext<'a> {
+    pub left_gesture: Option<&'a str>,
+    pub right_gesture: Option<&'a str>,
+    pub face_expr: Option<&'a str>,
+}
+
+/// 九宮格位置觸發規則（指定格子 A＋手部 A＋可選靜態手勢/表情 A，可選「且」格子 B＋手部 B＋過濾 B）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridZoneRule {
     pub cell: u8,
     pub hand: GridHandTarget,
+    #[serde(default)]
+    pub filter_a: GridConditionFilter,
     #[serde(default)]
     pub use_and: bool,
     #[serde(default = "default_grid_cell_b")]
     pub cell_b: u8,
     #[serde(default)]
     pub hand_b: GridSecondaryHandTarget,
+    #[serde(default)]
+    pub filter_b: GridConditionFilter,
     #[serde(default = "default_grid_hold_secs")]
     pub hold_secs: f32,
     pub action: GestureAction,
@@ -583,6 +700,43 @@ impl WaveTracker {
     }
 }
 
+/// 評估九宮格單一條件的附加過濾（手部靜態手勢或臉部表情）是否符合
+fn matches_grid_condition_filter(
+    filter: GridConditionFilter,
+    check_left: bool,
+    check_right: bool,
+    live: GridLiveContext<'_>,
+) -> bool {
+    let Some(expected) = filter.expected_ai_name() else {
+        return true;
+    };
+    if filter.is_face_expression() {
+        return live.face_expr == Some(expected);
+    }
+    (check_left && live.left_gesture == Some(expected))
+        || (check_right && live.right_gesture == Some(expected))
+}
+
+/// 格式化九宮格規則的人類可讀描述（含靜態手勢／臉部表情附加過濾）
+pub fn format_grid_rule_desc(rule: &GridZoneRule) -> String {
+    let fmt_part = |cell: u8, hand_lbl: &str, filter: GridConditionFilter| -> String {
+        if filter == GridConditionFilter::Any {
+            format!("{}({})", grid_cell_b_label(cell), hand_lbl)
+        } else {
+            format!("{}({}+{})", grid_cell_b_label(cell), hand_lbl, filter.label())
+        }
+    };
+    if rule.use_and {
+        format!(
+            "{} 且 {}",
+            fmt_part(rule.cell, rule.hand.label(), rule.filter_a),
+            fmt_part(rule.cell_b, rule.hand_b.label(), rule.filter_b),
+        )
+    } else {
+        fmt_part(rule.cell, rule.hand.label(), rule.filter_a)
+    }
+}
+
 impl GestureRecognizer {
     /// 建立新的手勢辨識器
     pub fn new() -> Self {
@@ -895,11 +1049,12 @@ impl GestureRecognizer {
         fired
     }
 
-    /// 根據左／右手在 640×480 畫面上的投影座標檢查九宮格觸發規則（停留 2 秒後觸發）
+    /// 根據左／右手在 640×480 畫面上的投影座標與即時手勢／表情檢查九宮格觸發規則
     pub fn update_grid_rules(
         &mut self,
         left_px: Option<(f32, f32)>,
         right_px: Option<(f32, f32)>,
+        live: GridLiveContext<'_>,
         settings: &GestureSettings,
     ) -> Vec<(String, GestureAction)> {
         let mut fired = Vec::new();
@@ -929,23 +1084,34 @@ impl GestureRecognizer {
             return fired;
         }
 
-        // 計算規則條件嚴格度分數：雙手同時條件優先於單手／排除條件
+        // 計算規則條件嚴格度分數：雙手同時條件與附加手勢/表情過濾優先於單純格位
         let rule_specificity = |rule: &GridZoneRule| -> u8 {
             let base = match rule.hand {
                 GridHandTarget::BothHands => 4,
                 _ => 1,
             };
+            let filter_a_bonus = if rule.filter_a == GridConditionFilter::Any {
+                0
+            } else {
+                2
+            };
             let extra = if rule.use_and {
-                match rule.hand_b {
+                let b_base = match rule.hand_b {
                     GridSecondaryHandTarget::RightHand
                     | GridSecondaryHandTarget::LeftHand
                     | GridSecondaryHandTarget::EitherHand => 3,
                     GridSecondaryHandTarget::NoLeftHand | GridSecondaryHandTarget::NoRightHand => 1,
-                }
+                };
+                let b_filter = if rule.filter_b == GridConditionFilter::Any {
+                    0
+                } else {
+                    2
+                };
+                b_base + b_filter
             } else {
                 0
             };
-            base + extra
+            base + filter_a_bonus + extra
         };
 
         let mut best_candidate: Option<((u8, u32), String, GestureAction)> = None;
@@ -954,40 +1120,85 @@ impl GestureRecognizer {
             if rule.action == GestureAction::None {
                 continue;
             }
-            // 先檢查主要條件（格子 A + 手部 A）
-            let matched_a = match rule.hand {
-                GridHandTarget::RightHand => right_cell == Some(rule.cell),
-                GridHandTarget::LeftHand => left_cell == Some(rule.cell),
-                GridHandTarget::EitherHand => {
-                    left_cell == Some(rule.cell) || right_cell == Some(rule.cell)
+            // 先檢查主要條件（格子 A + 手部 A + 過濾 A；cell == 0 代表「全部格子」）
+            let (hand_a_ok, a_left, a_right) = if rule.cell == 0 {
+                match rule.hand {
+                    GridHandTarget::RightHand => (right_cell.is_some(), false, true),
+                    GridHandTarget::LeftHand => (left_cell.is_some(), true, false),
+                    GridHandTarget::EitherHand => {
+                        // 若設定為全部格子 + 臉部表情過濾，即使雙手未舉起也允許純表情觸發
+                        let ok = if rule.filter_a.is_face_expression() {
+                            true
+                        } else {
+                            left_cell.is_some() || right_cell.is_some()
+                        };
+                        (ok, left_cell.is_some(), right_cell.is_some())
+                    }
+                    GridHandTarget::BothHands => {
+                        (left_cell.is_some() && right_cell.is_some(), true, true)
+                    }
                 }
-                GridHandTarget::BothHands => {
-                    left_cell == Some(rule.cell) && right_cell == Some(rule.cell)
+            } else {
+                match rule.hand {
+                    GridHandTarget::RightHand => (right_cell == Some(rule.cell), false, true),
+                    GridHandTarget::LeftHand => (left_cell == Some(rule.cell), true, false),
+                    GridHandTarget::EitherHand => {
+                        let l = left_cell == Some(rule.cell);
+                        let r = right_cell == Some(rule.cell);
+                        (l || r, l, r)
+                    }
+                    GridHandTarget::BothHands => (
+                        left_cell == Some(rule.cell) && right_cell == Some(rule.cell),
+                        true,
+                        true,
+                    ),
                 }
             };
-            // 若選擇「且」，則需同時符合第二條件（格子 B + 手部 B；cell_b == 0 代表「全部格子」）
+            let matched_a =
+                hand_a_ok && matches_grid_condition_filter(rule.filter_a, a_left, a_right, live);
+
+            // 若選擇「且」，則需同時符合第二條件（格子 B + 手部 B + 過濾 B；cell_b == 0 代表「全部格子」）
             let matched = if rule.use_and {
-                let matched_b = if rule.cell_b == 0 {
+                let (hand_b_ok, b_left, b_right) = if rule.cell_b == 0 {
                     match rule.hand_b {
-                        GridSecondaryHandTarget::RightHand => right_cell.is_some(),
-                        GridSecondaryHandTarget::LeftHand => left_cell.is_some(),
+                        GridSecondaryHandTarget::RightHand => (right_cell.is_some(), false, true),
+                        GridSecondaryHandTarget::LeftHand => (left_cell.is_some(), true, false),
                         GridSecondaryHandTarget::EitherHand => {
-                            left_cell.is_some() || right_cell.is_some()
+                            let ok = if rule.filter_b.is_face_expression() {
+                                true
+                            } else {
+                                left_cell.is_some() || right_cell.is_some()
+                            };
+                            (ok, left_cell.is_some(), right_cell.is_some())
                         }
-                        GridSecondaryHandTarget::NoLeftHand => left_cell.is_none(),
-                        GridSecondaryHandTarget::NoRightHand => right_cell.is_none(),
+                        GridSecondaryHandTarget::NoLeftHand => (left_cell.is_none(), false, false),
+                        GridSecondaryHandTarget::NoRightHand => {
+                            (right_cell.is_none(), false, false)
+                        }
                     }
                 } else {
                     match rule.hand_b {
-                        GridSecondaryHandTarget::RightHand => right_cell == Some(rule.cell_b),
-                        GridSecondaryHandTarget::LeftHand => left_cell == Some(rule.cell_b),
-                        GridSecondaryHandTarget::EitherHand => {
-                            left_cell == Some(rule.cell_b) || right_cell == Some(rule.cell_b)
+                        GridSecondaryHandTarget::RightHand => {
+                            (right_cell == Some(rule.cell_b), false, true)
                         }
-                        GridSecondaryHandTarget::NoLeftHand => left_cell != Some(rule.cell_b),
-                        GridSecondaryHandTarget::NoRightHand => right_cell != Some(rule.cell_b),
+                        GridSecondaryHandTarget::LeftHand => {
+                            (left_cell == Some(rule.cell_b), true, false)
+                        }
+                        GridSecondaryHandTarget::EitherHand => {
+                            let l = left_cell == Some(rule.cell_b);
+                            let r = right_cell == Some(rule.cell_b);
+                            (l || r, l, r)
+                        }
+                        GridSecondaryHandTarget::NoLeftHand => {
+                            (left_cell != Some(rule.cell_b), false, false)
+                        }
+                        GridSecondaryHandTarget::NoRightHand => {
+                            (right_cell != Some(rule.cell_b), false, false)
+                        }
                     }
                 };
+                let matched_b =
+                    hand_b_ok && matches_grid_condition_filter(rule.filter_b, b_left, b_right, live);
                 matched_a && matched_b
             } else {
                 matched_a
@@ -1002,17 +1213,7 @@ impl GestureRecognizer {
                 hold_dur,
                 Duration::from_millis(3000),
             ) {
-                let desc = if rule.use_and {
-                    format!(
-                        "九宮格{}({}) 且 {}({})",
-                        rule.cell,
-                        rule.hand.label(),
-                        grid_cell_b_label(rule.cell_b),
-                        rule.hand_b.label()
-                    )
-                } else {
-                    format!("九宮格{}({})", rule.cell, rule.hand.label())
-                };
+                let desc = format!("九宮格{}", format_grid_rule_desc(rule));
                 let key = (
                     rule_specificity(rule),
                     (rule.hold_secs.clamp(0.0, 30.0) * 10.0) as u32,
@@ -2902,5 +3103,51 @@ mod tests {
 
         // 手離開畫面 → 回傳 None（不保留舊格號）
         assert_eq!(sticky_grid_cell(None, Some(5)), None);
+    }
+
+    /// 驗證九宮格規則可搭配「手部靜態手勢」與「臉部表情」過濾條件
+    #[test]
+    fn test_grid_rules_with_hand_gesture_and_face_expression() {
+        let mut rec = GestureRecognizer::new();
+        let mut settings = GestureSettings::default();
+        settings.enabled = true;
+        settings.grid_rules = vec![GridZoneRule {
+            cell: 5,
+            hand: GridHandTarget::RightHand,
+            filter_a: GridConditionFilter::Ok,
+            use_and: true,
+            cell_b: 0,
+            hand_b: GridSecondaryHandTarget::EitherHand,
+            filter_b: GridConditionFilter::FaceSmile,
+            hold_secs: 0.0,
+            action: GestureAction::FlameAura,
+        }];
+
+        // 右手在格 5 但手勢不是 OK → 不觸發
+        let miss = rec.update_grid_rules(
+            None,
+            Some((320.0, 240.0)),
+            GridLiveContext {
+                left_gesture: None,
+                right_gesture: Some("✊ 握拳 (Fist)"),
+                face_expr: Some("😄 開心微笑"),
+            },
+            &settings,
+        );
+        assert!(miss.is_empty());
+
+        // 右手在格 5 比 OK 且開心微笑 → 立即觸發
+        let hit = rec.update_grid_rules(
+            None,
+            Some((320.0, 240.0)),
+            GridLiveContext {
+                left_gesture: None,
+                right_gesture: Some("👌 OK 手勢"),
+                face_expr: Some("😄 開心微笑"),
+            },
+            &settings,
+        );
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].1, GestureAction::FlameAura);
     }
 }
