@@ -562,22 +562,12 @@ impl AiVisionEngine {
         })
     }
 
-    /// 針對手腕／手掌周圍 ROI 執行 21 點手部關鍵點推論，計算手指關節彎曲角度與指尖到手腕距離
-    ///
-    /// 裁切框邊長會自適應手部大小（優先取上一幀掌長 × 3.3，其次以前臂長估算，
-    /// 最後退回固定 136px，範圍限制 96 ~ 240px）；首次推論失敗（信心不足或幾何不符）時，
-    /// 再以放大 1.4 倍的裁切框重試一次，解決「手指被裁出框外」導致的誤判。
-    pub fn analyze_hand_roi(
-        &mut self,
-        rgba: &[u8],
+    /// 計算手部 ROI 裁切框中心與邊長（供推論與預覽診斷候選框共用，確保顯示與實際取樣完全一致）
+    pub fn compute_hand_roi_box(
         hand_px: (f32, f32),
         elbow_px: Option<(f32, f32)>,
         size_hint_px: Option<f32>,
-    ) -> Option<HandAnalysis> {
-        if self.hand_session.is_none() || rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
-            return None;
-        }
-
+    ) -> ((f32, f32), f32) {
         // 依前臂指向將裁切中心往指尖方向推進（避免肘關節被納入裁切框內而誤抓手肘）
         let (cx, cy) = if let Some((ex, ey)) = elbow_px {
             let dx = hand_px.0 - ex;
@@ -608,6 +598,30 @@ impl AiVisionEngine {
             136.0
         }
         .clamp(96.0, 240.0);
+
+        let half = base * 0.5;
+        let clamped_cx = cx.clamp(half, VCAM_WIDTH as f32 - half);
+        let clamped_cy = cy.clamp(half, VCAM_HEIGHT as f32 - half);
+        ((clamped_cx, clamped_cy), base)
+    }
+
+    /// 針對手腕／手掌周圍 ROI 執行 21 點手部關鍵點推論，計算手指關節彎曲角度與指尖到手腕距離
+    ///
+    /// 裁切框邊長會自適應手部大小（優先取上一幀掌長 × 3.3，其次以前臂長估算，
+    /// 最後退回固定 136px，範圍限制 96 ~ 240px）；首次推論失敗（信心不足或幾何不符）時，
+    /// 再以放大 1.4 倍的裁切框重試一次，解決「手指被裁出框外」導致的誤判。
+    pub fn analyze_hand_roi(
+        &mut self,
+        rgba: &[u8],
+        hand_px: (f32, f32),
+        elbow_px: Option<(f32, f32)>,
+        size_hint_px: Option<f32>,
+    ) -> Option<HandAnalysis> {
+        if self.hand_session.is_none() || rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
+            return None;
+        }
+
+        let ((cx, cy), base) = Self::compute_hand_roi_box(hand_px, elbow_px, size_hint_px);
         let retry = (base * 1.4).clamp(96.0, 240.0);
 
         if let Some(ha) = self.run_hand_inference(rgba, cx, cy, base, hand_px, elbow_px) {

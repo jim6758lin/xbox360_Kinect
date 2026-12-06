@@ -297,7 +297,7 @@ impl Default for SharedState {
             preview_left_palm_px: None,
             preview_right_palm_px: None,
             hand_debug: None,
-            hand_debug_overlay: false,
+            hand_debug_overlay: true,
         }
     }
 }
@@ -550,6 +550,8 @@ struct HandSideState {
     analysis: Option<HandAnalysis>,
     /// 最近一次成功推論的掌長（像素），作為下一幀自適應裁切框的尺寸提示
     palm_len: Option<f32>,
+    /// 依骨架手腕／手肘估算的候選 ROI 裁切框（即使 21 點尚未鎖定仍可於預覽顯示取樣範圍）
+    candidate_roi: Option<((f32, f32), f32)>,
 }
 
 /// 單手的 21 點推論提示（手腕、手肘與上一幀掌長，供自適應裁切框使用）
@@ -687,7 +689,11 @@ fn pump_hand_tracking(
         }
     }
 
-    // 2. 手腕離場時立即清除該手分析與掌長提示（另一手不受影響）
+    // 2. 依骨架手腕更新候選 ROI；手腕離場時立即清除該手分析與掌長提示（另一手不受影響）
+    right.candidate_roi =
+        rh_px.map(|w| AiVisionEngine::compute_hand_roi_box(w, re_px, right.palm_len));
+    left.candidate_roi =
+        lh_px.map(|w| AiVisionEngine::compute_hand_roi_box(w, le_px, left.palm_len));
     if rh_px.is_none() {
         right.analysis = None;
         right.palm_len = None;
@@ -697,8 +703,12 @@ fn pump_hand_tracking(
         left.palm_len = None;
     }
 
-    // 3. 偶數幀且無在途工作時送出新推論（攜帶上一幀掌長作為自適應裁切框提示）
-    if !pipeline.pending && frame_seq_counter % 2 == 0 && (lh_px.is_some() || rh_px.is_some())
+    // 3. 偶數幀且無在途工作時送出新推論（攜帶上一幀掌長作為自適應裁切框提示）；
+    //    畫面尚未就緒時不送出，避免白拷一份空緩衝
+    if !pipeline.pending
+        && frame_seq_counter % 2 == 0
+        && (lh_px.is_some() || rh_px.is_some())
+        && rgba.len() == COLOR_WIDTH * COLOR_HEIGHT * 4
     {
         let job = HandInferenceJob {
             rgba: rgba.to_vec(),
@@ -727,10 +737,38 @@ fn pump_hand_tracking(
         }
     }
 
-    // 4. 九宮格座標一律採用掌心（中指根部 landmark 9）：
-    //    握拳時指尖錨點會是 None，若改用指尖座標將導致拳頭進不了格子
-    let left_palm = left.analysis.as_ref().map(|ha| ha.palm_center_px);
-    let right_palm = right.analysis.as_ref().map(|ha| ha.palm_center_px);
+    // 4. 九宮格座標優先採用 21 點掌心（landmark 9）；若 21 點尚未鎖定但骨架已看到手腕，
+    //    退回手腕沿前臂外推的掌心位置，避免格位長期停在 L:- R:-
+    let fallback_palm = |wrist: Option<(f32, f32)>, elbow: Option<(f32, f32)>| -> Option<(f32, f32)> {
+        let w = wrist?;
+        Some(if let Some(e) = elbow {
+            let dx = w.0 - e.0;
+            let dy = w.1 - e.1;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len >= 20.0 {
+                (
+                    (w.0 + (dx / len) * (len * 0.25).clamp(10.0, 26.0))
+                        .clamp(0.0, COLOR_WIDTH as f32 - 1.0),
+                    (w.1 + (dy / len) * (len * 0.25).clamp(10.0, 26.0))
+                        .clamp(0.0, COLOR_HEIGHT as f32 - 1.0),
+                )
+            } else {
+                w
+            }
+        } else {
+            w
+        })
+    };
+    let left_palm = left
+        .analysis
+        .as_ref()
+        .map(|ha| ha.palm_center_px)
+        .or_else(|| fallback_palm(lh_px, le_px));
+    let right_palm = right
+        .analysis
+        .as_ref()
+        .map(|ha| ha.palm_center_px)
+        .or_else(|| fallback_palm(rh_px, re_px));
     let lv = left.palm.update(left_palm);
     let rv = right.palm.update(right_palm);
     Some((lv, rv))
@@ -754,18 +792,26 @@ fn format_hand_status(ha: &HandAnalysis, side: &str, base: &str) -> String {
     )
 }
 
-/// 由手部分析結果組裝單手診斷疊加資料（ROI 裁切框、21 點關鍵點與即時分數標籤）
-fn build_hand_debug_side(ha: &HandAnalysis) -> HandDebugSide {
-    HandDebugSide {
-        roi: Some(ha.roi),
-        landmarks: ha.landmarks_px.iter().map(|p| (p[0], p[1])).collect(),
-        label: format!(
-            "{} {:.0}% 握:{:.2} 開:{:.2}",
-            ha.gesture_name,
-            ha.confidence * 100.0,
-            ha.fist_score,
-            ha.open_score
-        ),
+/// 由手部分析結果（或僅有候選 ROI 時）組裝單手診斷疊加資料（ROI 裁切框、21 點關鍵點與即時分數標籤）
+fn build_hand_debug_side(state: &HandSideState) -> Option<HandDebugSide> {
+    if let Some(ha) = state.analysis.as_ref() {
+        Some(HandDebugSide {
+            roi: Some(ha.roi),
+            landmarks: ha.landmarks_px.iter().map(|p| (p[0], p[1])).collect(),
+            label: format!(
+                "{} {:.0}% 握:{:.2} 開:{:.2}",
+                ha.gesture_name,
+                ha.confidence * 100.0,
+                ha.fist_score,
+                ha.open_score
+            ),
+        })
+    } else {
+        state.candidate_roi.map(|roi| HandDebugSide {
+            roi: Some(roi),
+            landmarks: Vec::new(),
+            label: "ROI 候選 (等待 21 點鎖定)".to_string(),
+        })
     }
 }
 
@@ -1101,6 +1147,10 @@ fn spawn_capture_worker(
         let mut right_hand = HandSideState::default();
         // 獨立手部推論執行緒（第 2 層）：把 21 點手部模型推論移出 30fps 擷取迴圈
         let mut hand_pipeline = spawn_hand_inference_thread();
+        // Kinect 骨架診斷文字（骨架未偵測時於狀態列顯示具體原因，便於現場排除）
+        let mut kinect_skel_diag: Option<String> = None;
+        // 最近一次成功的 Kinect 骨架與其時間（單幀讀取失敗時短暫沿用，避免狀態列與格位閃爍）
+        let mut last_kinect_skel: Option<(SkeletonSnapshot, Instant)> = None;
         let mut last_logged_arm_pose = String::new();
         let mut last_arm_log_at = Instant::now() - Duration::from_secs(10);
         let mut last_grid_cells: (Option<usize>, Option<usize>) = (None, None);
@@ -1677,11 +1727,8 @@ fn spawn_capture_worker(
                         // 組裝手部偵測診斷疊加資料（僅在開啟診斷層時才配置，避免無謂記憶體配置）
                         st.hand_debug = if st.hand_debug_overlay {
                             Some(HandDebugFrame {
-                                left: left_hand.analysis.as_ref().map(build_hand_debug_side),
-                                right: right_hand
-                                    .analysis
-                                    .as_ref()
-                                    .map(build_hand_debug_side),
+                                left: build_hand_debug_side(&left_hand),
+                                right: build_hand_debug_side(&right_hand),
                             })
                         } else {
                             None
@@ -1739,7 +1786,22 @@ fn spawn_capture_worker(
                                     arm.hand_span_m
                                 )
                             }
-                            None => format!("身體骨架: 未偵測 ｜ {}", cell_str),
+                            None => match kinect_skel_diag.as_ref() {
+                                // Kinect 來源時附上具體未偵測原因（追蹤未啟用／未偵測到玩家）
+                                Some(d) => format!("身體骨架: 未偵測（{}） ｜ {}", d, cell_str),
+                                None => {
+                                    let ap = ai_engine.latest_avatar_pose();
+                                    let has_any = ap.head_px.is_some()
+                                        || ap.shoulder_center_px.is_some()
+                                        || ap.hand_left_px.is_some()
+                                        || ap.hand_right_px.is_some();
+                                    if has_any {
+                                        format!("身體骨架: 部分偵測 ｜ {}", cell_str)
+                                    } else {
+                                        format!("身體骨架: 未偵測 ｜ {}", cell_str)
+                                    }
+                                }
+                            },
                         };
                         // 依左右手各自輸出手勢狀態列（兩手獨立，避免右手結果覆蓋左手）
                         let mut hand_statuses: Vec<String> = Vec::new();
@@ -1796,11 +1858,22 @@ fn spawn_capture_worker(
 
             // 僅在 Kinect 連線時讀取骨架進行追焦與手勢觸發，每 500ms 輪詢仰角與加速度計
             if let Some(ActiveCapture::Kinect(s)) = active_capture.as_mut() {
-                let skel_opt = s.read_primary_skeleton();
-                let head_offset = skel_opt.map(|sk| sk.head.y.atan2(sk.head.z).to_degrees());
+                // 讀取本幀骨架；單幀讀取失敗（彩色與骨架影格時序落差）時於 350ms 內沿用上一幀，
+                // 避免狀態列與九宮格格位因單幀取不到影格而閃爍成「未偵測」
+                if let Some(skel) = s.read_primary_skeleton() {
+                    last_kinect_skel = Some((skel, Instant::now()));
+                } else if last_kinect_skel
+                    .as_ref()
+                    .is_none_or(|(_, t)| t.elapsed() >= Duration::from_millis(350))
+                {
+                    last_kinect_skel = None;
+                }
+                let skel_ref = last_kinect_skel.as_ref().map(|(skel, _)| skel);
+                let head_offset = skel_ref.map(|sk| sk.head.y.atan2(sk.head.z).to_degrees());
 
                 // 1. 處理手勢與自訂姿勢識別，並更新右手/頭部螢幕投影座標
-                if let Some(skel) = skel_opt.as_ref() {
+                if let Some(skel) = skel_ref {
+                    kinect_skel_diag = None;
                     let mirror = mirror_flag.load(Ordering::Relaxed);
                     let hp = project_joint_to_color_px(skel.head, mirror);
                     let sc = project_joint_to_color_px(skel.shoulder_center, mirror);
@@ -1827,10 +1900,24 @@ fn spawn_capture_worker(
                         shoulder_width_px: sw,
                     };
                     latest_arm_pose = Some(classify_arm_poses(skel));
+                    // 以 Kinect 骨架的手腕／手肘座標驅動 21 點手部模型：
+                    // 與 Webcam 路徑共用同一條非同步推論管線，讓握拳／張開手掌辨識、
+                    // 手指手勢 LOG 與手部診斷疊加層在 Kinect 下同樣生效
+                    let verified_palms = pump_hand_tracking(
+                        &mut hand_pipeline,
+                        &local_rgba,
+                        frame_seq_counter,
+                        hl,
+                        el,
+                        hr,
+                        er,
+                        &mut left_hand,
+                        &mut right_hand,
+                    );
                     update_skeleton_tracking_and_triggers(
                         skel,
                         mirror,
-                        None,
+                        verified_palms,
                         &mut recognizer,
                         &gestures,
                         &mut particles,
@@ -1844,6 +1931,13 @@ fn spawn_capture_worker(
                 } else {
                     latest_arm_pose = None;
                     skeleton_overlay = SkeletonOverlayInput::default();
+                    // 依實際原因輸出診斷文字（狀態列會顯示，便於現場排除為何偵測不到骨架）
+                    kinect_skel_diag = Some(if !s.skeleton_tracking_enabled() {
+                        "Kinect 骨架追蹤未啟用（初始化退回純彩色，可能被其他程式佔用）".to_string()
+                    } else {
+                        "Kinect 已啟用骨架追蹤但未偵測到玩家（請退到 0.8~3.5m、頭肩入鏡）"
+                            .to_string()
+                    });
                 }
 
                 // 2. 處理自動追焦仰角 (Auto-Tilt)
@@ -5364,9 +5458,14 @@ fn draw_hand_debug_overlay_from_shared(
         let Some(s) = side else { continue };
         let rgba = |a: u8| egui::Color32::from_rgba_unmultiplied(color.0, color.1, color.2, a);
 
-        // 1. ROI 裁切框（推論實際取樣範圍）
+        // 1. ROI 裁切框（推論實際取樣範圍，依預覽畫布比例縮放）
+        let scale_x = rect.width() / COLOR_WIDTH as f32;
+        let scale_y = rect.height() / COLOR_HEIGHT as f32;
         if let Some((center, size)) = s.roi {
-            let roi_rect = egui::Rect::from_center_size(map(center), egui::vec2(size, size));
+            let roi_rect = egui::Rect::from_center_size(
+                map(center),
+                egui::vec2(size * scale_x, size * scale_y),
+            );
             painter.rect_stroke(
                 roi_rect,
                 egui::CornerRadius::same(3),
