@@ -14,6 +14,7 @@ use ort::ep;
 use ort::session::Session;
 use ort::value::Tensor;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const MODNET_W: usize = 384;
 const MODNET_H: usize = 288;
@@ -70,6 +71,12 @@ pub struct HandAnalysis {
     /// 實際偵測到的伸展手指指尖聚合座標（看不到手指時為 `None`，僅供顯示用途；
     /// 九宮格觸發請一律使用 `palm_center_px`，否則握拳時會沒有座標）
     pub finger_anchor_px: Option<(f32, f32)>,
+    /// 21 點手部關鍵點於 640×480 畫面中的像素座標（供診斷疊加層繪製）
+    pub landmarks_px: [[f32; 2]; 21],
+    /// 本次推論實際使用的 ROI 裁切框（中心、邊長，畫面像素）供診斷疊加層繪製
+    pub roi: ((f32, f32), f32),
+    /// 掌長（手腕 → 中指根部，像素），作為下一幀自適應裁切框的尺寸提示
+    pub palm_len_px: f32,
 }
 
 /// 雙手／手臂即時姿勢分析結果（高舉、90°、小於45°、碰頭與關節角度／距離）
@@ -106,15 +113,42 @@ pub struct AiVisionEngine {
     last_avatar_pose: AvatarPoseInput,
 }
 
+/// 全域共用的 ONNX Runtime 環境（ONNX Runtime 每個程序只允許建立一次環境，
+/// 擷取主執行緒與獨立手部推論執行緒必須共用同一個 `Environment`）
+static GLOBAL_ENV: OnceLock<Environment> = OnceLock::new();
+
+/// 取得（或首次建立）全域 ONNX Runtime 環境（優先啟用 DirectML GPU 加速，失敗則退回 CPU）
+fn global_env() -> Option<Environment> {
+    if let Some(env) = GLOBAL_ENV.get() {
+        return Some(env.clone());
+    }
+    let built = ort::init()
+        .with_name("kinect_studio_ai")
+        .with_execution_providers([ep::DirectML::default().build()])
+        .build()
+        .or_else(|_| ort::init().with_name("kinect_studio_ai").build());
+    if let Ok(env) = built {
+        let _ = GLOBAL_ENV.set(env);
+    }
+    // 無論是自己建立成功或另一執行緒已抢先建立，一律回傳目前全域環境
+    GLOBAL_ENV.get().cloned()
+}
+
 impl AiVisionEngine {
     /// 自動搜尋執行檔旁或工作目錄下的 `models/` 資料夾並載入 ONNX 模型（優先啟用 DirectML GPU 加速）
     pub fn load_default() -> Self {
-        let env = ort::init()
-            .with_name("kinect_studio_ai")
-            .with_execution_providers([ep::DirectML::default().build()])
-            .build()
-            .or_else(|_| ort::init().with_name("kinect_studio_ai").build())
-            .ok();
+        Self::load_models(true)
+    }
+
+    /// 載入除 21 點手部模型之外的所有模型（手部推論已改由獨立執行緒負責，
+    /// 擷取主引擎若再載入一次只會白白浪費一份記憶體）
+    pub fn load_default_without_hand() -> Self {
+        Self::load_models(false)
+    }
+
+    /// 依 `with_hand` 決定是否載入手部模型，載入所有可用的 ONNX 模型（內部共用實作）
+    fn load_models(with_hand: bool) -> Self {
+        let env = global_env();
 
         let model_dir = find_models_dir();
         let modnet_path = model_dir.as_ref().map(|d| d.join("modnet_portrait.onnx"));
@@ -122,7 +156,11 @@ impl AiVisionEngine {
             .as_ref()
             .map(|d| d.join("selfie_segmentation.onnx"));
         let pose_path = model_dir.as_ref().map(|d| d.join("movenet_lightning.onnx"));
-        let hand_path = model_dir.as_ref().map(|d| d.join("hand_landmark.onnx"));
+        let hand_path = if with_hand {
+            model_dir.as_ref().map(|d| d.join("hand_landmark.onnx"))
+        } else {
+            None
+        };
         let face_path = model_dir.as_ref().map(|d| d.join("face_landmark.onnx"));
 
         let mut seg_kind = None;
@@ -175,6 +213,41 @@ impl AiVisionEngine {
             last_head_box: None,
             last_avatar_pose: AvatarPoseInput::default(),
         }
+    }
+
+    /// 僅載入 21 點手部模型（供獨立手部推論執行緒使用，
+    /// 與擷取主執行緒共用同一個全域 ONNX 環境，避免重複載入去背／骨架／臉部模型浪費記憶體）
+    pub fn load_hand_only() -> Self {
+        let env = global_env();
+        let hand_session = find_models_dir().and_then(|dir| {
+            let p = dir.join("hand_landmark.onnx");
+            if p.exists() {
+                env.as_ref().and_then(|e| build_session(e, &p))
+            } else {
+                None
+            }
+        });
+
+        Self {
+            _env: env,
+            seg_session: None,
+            seg_kind: None,
+            pose_session: None,
+            hand_session,
+            face_session: None,
+            seg_input_buf: Vec::new(),
+            pose_input_buf: Vec::new(),
+            hand_input_buf: vec![0.0f32; HAND_H * HAND_W * 3],
+            face_input_buf: Vec::new(),
+            seg_small_mask: Vec::new(),
+            last_head_box: None,
+            last_avatar_pose: AvatarPoseInput::default(),
+        }
+    }
+
+    /// 磁碟上是否存在可用的 21 點手部模型（供判斷是否需啟動獨立手部推論執行緒）
+    pub fn hand_model_available() -> bool {
+        find_models_dir().is_some_and(|d| d.join("hand_landmark.onnx").exists())
     }
 
     /// 取得最近一次 MoveNet 推論出的臉部中心與肩寬（不依賴手腕是否入鏡，供動態頭套精準定位）
@@ -490,14 +563,18 @@ impl AiVisionEngine {
     }
 
     /// 針對手腕／手掌周圍 ROI 執行 21 點手部關鍵點推論，計算手指關節彎曲角度與指尖到手腕距離
+    ///
+    /// 裁切框邊長會自適應手部大小（優先取上一幀掌長 × 3.3，其次以前臂長估算，
+    /// 最後退回固定 136px，範圍限制 96 ~ 240px）；首次推論失敗（信心不足或幾何不符）時，
+    /// 再以放大 1.4 倍的裁切框重試一次，解決「手指被裁出框外」導致的誤判。
     pub fn analyze_hand_roi(
         &mut self,
         rgba: &[u8],
         hand_px: (f32, f32),
         elbow_px: Option<(f32, f32)>,
+        size_hint_px: Option<f32>,
     ) -> Option<HandAnalysis> {
-        let session = self.hand_session.as_mut()?;
-        if rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
+        if self.hand_session.is_none() || rgba.len() != VCAM_WIDTH * VCAM_HEIGHT * 4 {
             return None;
         }
 
@@ -508,14 +585,53 @@ impl AiVisionEngine {
             let arm_len = (dx * dx + dy * dy).sqrt();
             if arm_len >= 20.0 {
                 let shift = (arm_len * 0.32).clamp(16.0, 36.0);
-                (hand_px.0 + (dx / arm_len) * shift, hand_px.1 + (dy / arm_len) * shift)
+                (
+                    hand_px.0 + (dx / arm_len) * shift,
+                    hand_px.1 + (dy / arm_len) * shift,
+                )
             } else {
                 (hand_px.0, hand_px.1 - 18.0)
             }
         } else {
             (hand_px.0, hand_px.1 - 18.0)
         };
-        let box_size = 136.0_f32;
+
+        // 自適應裁切邊長：上一幀掌長提示 → 前臂長估算 → 固定預設值
+        let forearm_len = elbow_px
+            .map(|(ex, ey)| ((hand_px.0 - ex).powi(2) + (hand_px.1 - ey).powi(2)).sqrt())
+            .unwrap_or(0.0);
+        let base = if let Some(pl) = size_hint_px.filter(|pl| *pl >= 8.0) {
+            pl * 3.3
+        } else if forearm_len >= 20.0 {
+            forearm_len * 1.25
+        } else {
+            136.0
+        }
+        .clamp(96.0, 240.0);
+        let retry = (base * 1.4).clamp(96.0, 240.0);
+
+        if let Some(ha) = self.run_hand_inference(rgba, cx, cy, base, hand_px, elbow_px) {
+            return Some(ha);
+        }
+        // 首次失敗且放大框確實不同時才重試，避免重複推論浪費時間
+        if (retry - base).abs() > 1.0 {
+            self.run_hand_inference(rgba, cx, cy, retry, hand_px, elbow_px)
+        } else {
+            None
+        }
+    }
+
+    /// 以指定裁切框執行一次 21 點手部推論並產出分析結果（信心或幾何驗證失敗時回傳 `None`）
+    fn run_hand_inference(
+        &mut self,
+        rgba: &[u8],
+        cx: f32,
+        cy: f32,
+        box_size: f32,
+        hand_px: (f32, f32),
+        elbow_px: Option<(f32, f32)>,
+    ) -> Option<HandAnalysis> {
+        let session = self.hand_session.as_mut()?;
         let half = box_size * 0.5;
         let x0 = (cx - half).clamp(0.0, VCAM_WIDTH as f32 - box_size);
         let y0 = (cy - half).clamp(0.0, VCAM_HEIGHT as f32 - box_size);
@@ -597,6 +713,13 @@ impl AiVisionEngine {
             px_scale,
         );
 
+        // 21 點關鍵點轉為畫面像素座標（供診斷疊加層繪製）
+        let mut landmarks_px = [[0.0f32; 2]; 21];
+        for (i, lm) in landmarks_px.iter_mut().enumerate() {
+            let p = pt(i);
+            *lm = [x0 + p[0] * px_scale, y0 + p[1] * px_scale];
+        }
+
         Some(HandAnalysis {
             confidence,
             finger_angles_deg,
@@ -608,6 +731,9 @@ impl AiVisionEngine {
             open_score,
             palm_center_px,
             finger_anchor_px,
+            landmarks_px,
+            roi: ((x0 + box_size * 0.5, y0 + box_size * 0.5), box_size),
+            palm_len_px: palm_len * px_scale,
         })
     }
 
@@ -1210,7 +1336,7 @@ mod tests {
         assert!(engine.segment_foreground(&rgba, &mut mask));
         assert_eq!(mask.len(), VCAM_WIDTH * VCAM_HEIGHT);
         let _ = engine.estimate_skeleton(&rgba, true);
-        let _ = engine.analyze_hand_roi(&rgba, (320.0, 240.0), Some((320.0, 340.0)));
+        let _ = engine.analyze_hand_roi(&rgba, (320.0, 240.0), Some((320.0, 340.0)), None);
         if engine.has_face_landmarks() {
             let _ = engine.analyze_face_roi(&rgba, (320.0, 180.0), 140.0);
         }

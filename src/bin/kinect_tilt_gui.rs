@@ -223,6 +223,28 @@ struct SharedState {
     ai_gesture_logs: VecDeque<String>,
     preview_left_palm_px: Option<(f32, f32)>,
     preview_right_palm_px: Option<(f32, f32)>,
+    /// 手部偵測診斷疊加資料（ROI 框、21 點關鍵點與即時手勢分數）
+    hand_debug: Option<HandDebugFrame>,
+    /// 是否在預覽畫面疊加手部偵測診斷層（供現場調整門檻）
+    hand_debug_overlay: bool,
+}
+
+/// 單一手的手部偵測診斷資料（供預覽疊加層繪製）
+#[derive(Debug, Clone, Default)]
+struct HandDebugSide {
+    /// ROI 裁切框（中心、邊長，畫面像素）
+    roi: Option<((f32, f32), f32)>,
+    /// 21 點手部關鍵點畫面座標
+    landmarks: Vec<(f32, f32)>,
+    /// 即時資訊文字（手勢、信心、握／開分數）
+    label: String,
+}
+
+/// 左右手的手部偵測診斷資料
+#[derive(Debug, Clone, Default)]
+struct HandDebugFrame {
+    left: Option<HandDebugSide>,
+    right: Option<HandDebugSide>,
 }
 
 /// 寫入一筆帶有時間戳記的 ONNX Runtime 手勢／關節偵測 LOG（最多保留 80 筆）
@@ -274,6 +296,8 @@ impl Default for SharedState {
             ai_gesture_logs: VecDeque::with_capacity(80),
             preview_left_palm_px: None,
             preview_right_palm_px: None,
+            hand_debug: None,
+            hand_debug_overlay: false,
         }
     }
 }
@@ -524,12 +548,113 @@ struct HandSideState {
     palm: PalmTracker,
     /// 最近一幀的手部分析結果
     analysis: Option<HandAnalysis>,
+    /// 最近一次成功推論的掌長（像素），作為下一幀自適應裁切框的尺寸提示
+    palm_len: Option<f32>,
 }
 
-/// 以 21 點手部模型獨立驗證左右手掌心座標（支援單手出現、另一手離場或未入鏡的狀況）
+/// 單手的 21 點推論提示（手腕、手肘與上一幀掌長，供自適應裁切框使用）
+#[derive(Clone, Copy)]
+struct HandSideHint {
+    /// 手腕（掌根）於畫面中的像素座標（`None` 代表該手不在畫面內）
+    wrist: Option<(f32, f32)>,
+    /// 手肘像素座標（用於把裁切中心往指尖方向推進，避免誤抓手肘）
+    elbow: Option<(f32, f32)>,
+    /// 上一幀掌長提示（像素），自適應裁切框邊長的首選依據
+    size_hint: Option<f32>,
+}
+
+/// 送交獨立手部推論執行緒的工作（攜帶整幀 RGBA 與左右手提示）
+struct HandInferenceJob {
+    /// 640×480 RGBA 原始畫面（背景執行緒推論用）
+    rgba: Vec<u8>,
+    /// 左手推論提示
+    left: HandSideHint,
+    /// 右手推論提示
+    right: HandSideHint,
+}
+
+/// 獨立手部推論執行緒回傳的左右手結果
+struct HandInferenceResult {
+    /// 左手分析結果（該幀推論失敗為 `None`）
+    left: Option<HandAnalysis>,
+    /// 右手分析結果
+    right: Option<HandAnalysis>,
+}
+
+/// 手部推論管線：以獨立執行緒跑 21 點手部模型，
+/// 讓 30fps 擷取迴圈不再被手部推論卡住（第 2 層第 10 項）
+struct HandInferencePipeline {
+    /// 工作佇列傳送端（無手部模型時為 `None`）
+    job_tx: Option<Sender<HandInferenceJob>>,
+    /// 結果接收端
+    res_rx: Receiver<HandInferenceResult>,
+    /// 是否有尚未回傳的推論工作（避免工作佇列堆積造成延遲不斷累加）
+    pending: bool,
+    /// 背景推論執行緒是否仍在運作
+    alive: bool,
+}
+
+/// 啟動獨立手部推論執行緒並回傳管線（磁碟上無手部模型時回傳停用狀態）
+fn spawn_hand_inference_thread() -> HandInferencePipeline {
+    let (job_tx, job_rx) = mpsc::channel::<HandInferenceJob>();
+    let (res_tx, res_rx) = mpsc::channel::<HandInferenceResult>();
+    if !AiVisionEngine::hand_model_available() {
+        return HandInferencePipeline {
+            job_tx: None,
+            res_rx,
+            pending: false,
+            alive: false,
+        };
+    }
+
+    thread::spawn(move || {
+        // 背景執行緒只載入手部模型（與擷取主執行緒共用同一個 ONNX Runtime 環境）
+        let mut engine = AiVisionEngine::load_hand_only();
+        if !engine.has_hand_landmarks() {
+            return;
+        }
+        // 逐件取出工作並推論左右手，結果送回主執行緒（主執行緒以非阻塞方式收取）
+        while let Ok(job) = job_rx.recv() {
+            let left = job.left.wrist.and_then(|w| {
+                engine.analyze_hand_roi(&job.rgba, w, job.left.elbow, job.left.size_hint)
+            });
+            let right = job.right.wrist.and_then(|w| {
+                engine.analyze_hand_roi(&job.rgba, w, job.right.elbow, job.right.size_hint)
+            });
+            if res_tx.send(HandInferenceResult { left, right }).is_err() {
+                break;
+            }
+        }
+    });
+
+    HandInferencePipeline {
+        job_tx: Some(job_tx),
+        res_rx,
+        pending: false,
+        alive: true,
+    }
+}
+
+/// 將單手推論結果套用到該手狀態（套用滯回＋近幀多數決平滑；
+/// 該幀推論失敗時清除狀態列，但保留掌長提示供下一幀自適應裁切框使用）
+fn apply_hand_result(state: &mut HandSideState, res: Option<HandAnalysis>) {
+    if let Some(mut ha) = res {
+        // 套用滯回 + 近 5 幀多數決，消除「握拳／張開手掌／未分類」單幀抖動
+        ha.gesture_name = state
+            .smoother
+            .push(ha.gesture_name, ha.fist_score, ha.open_score);
+        state.palm_len = Some(ha.palm_len_px);
+        state.analysis = Some(ha);
+    } else {
+        state.analysis = None;
+    }
+}
+
+/// 非同步驅動左右手 21 點推論：收取背景執行緒結果、於偶數幀送出新工作，
+/// 並回傳經 EMA 平滑後的左右手掌心座標（供九宮格與骨架疊加使用）
 #[allow(clippy::too_many_arguments)]
-fn evaluate_verified_palms(
-    ai_engine: &mut AiVisionEngine,
+fn pump_hand_tracking(
+    pipeline: &mut HandInferencePipeline,
     rgba: &[u8],
     frame_seq_counter: u64,
     lh_px: Option<(f32, f32)>,
@@ -539,45 +664,71 @@ fn evaluate_verified_palms(
     left: &mut HandSideState,
     right: &mut HandSideState,
 ) -> Option<(Option<(f32, f32)>, Option<(f32, f32)>)> {
-    if !ai_engine.has_hand_landmarks() {
+    // 無手部模型（背景執行緒未啟動）時維持清空狀態，交由骨架外推掌心接手
+    if !pipeline.alive {
         left.analysis = None;
         right.analysis = None;
+        left.palm_len = None;
+        right.palm_len = None;
         left.palm = PalmTracker::default();
         right.palm = PalmTracker::default();
         return None;
     }
 
-    if frame_seq_counter % 2 == 0 {
-        // 偶數幀執行左右手 21 點推論（各自獨立，互不覆蓋）
-        if let Some(mut ha) = rh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, re_px)) {
-            // 套用滯回 + 近 5 幀多數決，消除「握拳／張開手掌／未分類」單幀抖動
-            ha.gesture_name = right
-                .smoother
-                .push(ha.gesture_name, ha.fist_score, ha.open_score);
-            right.analysis = Some(ha);
-        } else {
-            right.analysis = None;
+    // 1. 非阻塞收取背景推論結果；取不到就沿用上一幀結果
+    while let Ok(res) = pipeline.res_rx.try_recv() {
+        pipeline.pending = false;
+        // 該手手腕已離場時不採用舊結果，避免手離場後掌心又復活
+        if rh_px.is_some() {
+            apply_hand_result(right, res.right);
         }
-        if let Some(mut ha) = lh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, le_px)) {
-            ha.gesture_name = left
-                .smoother
-                .push(ha.gesture_name, ha.fist_score, ha.open_score);
-            left.analysis = Some(ha);
-        } else {
-            left.analysis = None;
-        }
-    } else {
-        // 奇數幀沿用上一幀推論結果；骨架手腕離場時才清除該手
-        if rh_px.is_none() {
-            right.analysis = None;
-        }
-        if lh_px.is_none() {
-            left.analysis = None;
+        if lh_px.is_some() {
+            apply_hand_result(left, res.left);
         }
     }
 
-    // 九宮格座標一律採用掌心（中指根部 landmark 9）：
-    // 握拳時指尖錨點會是 None，若改用指尖座標將導致拳頭進不了格子
+    // 2. 手腕離場時立即清除該手分析與掌長提示（另一手不受影響）
+    if rh_px.is_none() {
+        right.analysis = None;
+        right.palm_len = None;
+    }
+    if lh_px.is_none() {
+        left.analysis = None;
+        left.palm_len = None;
+    }
+
+    // 3. 偶數幀且無在途工作時送出新推論（攜帶上一幀掌長作為自適應裁切框提示）
+    if !pipeline.pending && frame_seq_counter % 2 == 0 && (lh_px.is_some() || rh_px.is_some())
+    {
+        let job = HandInferenceJob {
+            rgba: rgba.to_vec(),
+            left: HandSideHint {
+                wrist: lh_px,
+                elbow: le_px,
+                size_hint: left.palm_len,
+            },
+            right: HandSideHint {
+                wrist: rh_px,
+                elbow: re_px,
+                size_hint: right.palm_len,
+            },
+        };
+        let mut disconnected = false;
+        if let Some(tx) = pipeline.job_tx.as_ref() {
+            match tx.send(job) {
+                Ok(()) => pipeline.pending = true,
+                // 背景執行緒已結束（接收端被釋放）：停止後續送出，避免每 2 幀白拷一份畫面
+                Err(_) => disconnected = true,
+            }
+        }
+        if disconnected {
+            pipeline.job_tx = None;
+            pipeline.alive = false;
+        }
+    }
+
+    // 4. 九宮格座標一律採用掌心（中指根部 landmark 9）：
+    //    握拳時指尖錨點會是 None，若改用指尖座標將導致拳頭進不了格子
     let left_palm = left.analysis.as_ref().map(|ha| ha.palm_center_px);
     let right_palm = right.analysis.as_ref().map(|ha| ha.palm_center_px);
     let lv = left.palm.update(left_palm);
@@ -601,6 +752,21 @@ fn format_hand_status(ha: &HandAnalysis, side: &str, base: &str) -> String {
         a[0], a[1], a[2], a[3], a[4],
         r[0], p[0], r[1], p[1], r[2], p[2], r[3], p[3], r[4], p[4]
     )
+}
+
+/// 由手部分析結果組裝單手診斷疊加資料（ROI 裁切框、21 點關鍵點與即時分數標籤）
+fn build_hand_debug_side(ha: &HandAnalysis) -> HandDebugSide {
+    HandDebugSide {
+        roi: Some(ha.roi),
+        landmarks: ha.landmarks_px.iter().map(|p| (p[0], p[1])).collect(),
+        label: format!(
+            "{} {:.0}% 握:{:.2} 開:{:.2}",
+            ha.gesture_name,
+            ha.confidence * 100.0,
+            ha.fist_score,
+            ha.open_score
+        ),
+    }
 }
 
 /// 統一派發已觸發的手勢／格子規則動作並寫入事件紀錄
@@ -895,7 +1061,7 @@ fn spawn_capture_worker(
         let mut frame_seq_counter: u64 = 0;
         let mut local_rgba: Vec<u8> = Vec::with_capacity(COLOR_WIDTH * COLOR_HEIGHT * 4);
         let mut depth_mask_buf: Vec<u8> = vec![0u8; COLOR_WIDTH * COLOR_HEIGHT];
-        let mut ai_engine = AiVisionEngine::load_default();
+        let mut ai_engine = AiVisionEngine::load_default_without_hand();
         let mut latest_ai_skeleton: Option<SkeletonSnapshot> = None;
         let mut latest_kinect_avatar_pose = AvatarPoseInput::default();
 
@@ -933,6 +1099,8 @@ fn spawn_capture_worker(
         // 左／右手各自的手勢平滑、掌心追蹤與最新分析（避免右手結果覆蓋左手）
         let mut left_hand = HandSideState::default();
         let mut right_hand = HandSideState::default();
+        // 獨立手部推論執行緒（第 2 層）：把 21 點手部模型推論移出 30fps 擷取迴圈
+        let mut hand_pipeline = spawn_hand_inference_thread();
         let mut last_logged_arm_pose = String::new();
         let mut last_arm_log_at = Instant::now() - Duration::from_secs(10);
         let mut last_grid_cells: (Option<usize>, Option<usize>) = (None, None);
@@ -1296,8 +1464,8 @@ fn spawn_capture_worker(
                                 let re_px = project_joint_to_color_px(skel.elbow_right, mirror);
                                 let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
                                 let le_px = project_joint_to_color_px(skel.elbow_left, mirror);
-                                let verified_palms = evaluate_verified_palms(
-                                    &mut ai_engine,
+                                let verified_palms = pump_hand_tracking(
+                                    &mut hand_pipeline,
                                     &local_rgba,
                                     frame_seq_counter,
                                     lh_px,
@@ -1325,8 +1493,8 @@ fn spawn_capture_worker(
                                 // 若僅舉起單手（另一手離開畫面或被遮擋），仍沿用獨立關節與 21 點手部模型持續追蹤掌心
                                 latest_arm_pose = None;
                                 let pose = ai_engine.latest_avatar_pose();
-                                let verified_palms = evaluate_verified_palms(
-                                    &mut ai_engine,
+                                let verified_palms = pump_hand_tracking(
+                                    &mut hand_pipeline,
                                     &local_rgba,
                                     frame_seq_counter,
                                     pose.hand_left_px,
@@ -1505,6 +1673,19 @@ fn spawn_capture_worker(
                         // 更新即時手臂／手指關節／九宮格掌心或拳頭位置遙測列與 LOG 紀錄
                         st.preview_left_palm_px = skeleton_overlay.left_palm_px;
                         st.preview_right_palm_px = skeleton_overlay.right_palm_px;
+
+                        // 組裝手部偵測診斷疊加資料（僅在開啟診斷層時才配置，避免無謂記憶體配置）
+                        st.hand_debug = if st.hand_debug_overlay {
+                            Some(HandDebugFrame {
+                                left: left_hand.analysis.as_ref().map(build_hand_debug_side),
+                                right: right_hand
+                                    .analysis
+                                    .as_ref()
+                                    .map(build_hand_debug_side),
+                            })
+                        } else {
+                            None
+                        };
                         let left_cell = skeleton_overlay.left_palm_px.map(px_to_grid_cell);
                         let right_cell = skeleton_overlay.right_palm_px.map(px_to_grid_cell);
                         if (left_cell.is_some() || right_cell.is_some())
@@ -2238,6 +2419,12 @@ impl KinectTiltApp {
                                     time_s,
                                 );
                             }
+                            // 手部偵測診斷疊加層（ROI 框、21 點關鍵點與即時分數），與氣流開關互相獨立
+                            draw_hand_debug_overlay_from_shared(
+                                &self.shared,
+                                ui.painter(),
+                                img_rect,
+                            );
                         }
                     } else {
                         ui.painter().text(
@@ -2637,6 +2824,11 @@ impl KinectTiltApp {
                         // 若開啟九宮格，僅於「控制中心預覽畫布」疊加半透明流動氣功定位光暈（L 藍色、R 紅色），絕不影響對外串流畫面
                         let time_s = ui.input(|i| i.time);
                         draw_preview_qi_palms_from_shared(&self.shared, ui.painter(), rect, time_s);
+                    }
+
+                    // 手部偵測診斷疊加層（與「九宮格輔助線」開關互相獨立；隱私遮罩時不顯示）
+                    if self.config.effects.privacy_mode == PrivacyMode::Normal {
+                        draw_hand_debug_overlay_from_shared(&self.shared, ui.painter(), rect);
                     }
                 } else {
                     draw_placeholder(ui, rect, "正在等待第一張攝影機影像...", None);
@@ -3936,6 +4128,30 @@ impl KinectTiltApp {
 
         ui.add_space(8.0);
 
+        // --- 手部偵測診斷疊加層開關（於預覽畫面繪製 ROI 框、21 點關鍵點與即時分數） ---
+        ui.horizontal(|ui| {
+            let mut on = self
+                .shared
+                .lock()
+                .map(|st| st.hand_debug_overlay)
+                .unwrap_or(false);
+            if ui
+                .checkbox(&mut on, "🔬 手部偵測診斷疊加層")
+                .on_hover_text(
+                    "在預覽畫面疊加 ROI 裁切框、21 點手部關鍵點與即時握／開分數，供現場微調判定門檻",
+                )
+                .changed()
+            {
+                if let Ok(mut st) = self.shared.lock() {
+                    st.hand_debug_overlay = on;
+                    if !on {
+                        st.hand_debug = None;
+                    }
+                }
+            }
+        });
+        ui.add_space(8.0);
+
         // --- 區塊 2.5：九宮格手部位置觸發設定（格子 A＋手部 A，可選「即觸發」或「且」格子 B＋手部 B） ---
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(28, 32, 40))
@@ -5087,6 +5303,123 @@ impl eframe::App for KinectTiltApp {
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+/// 手部骨架 21 點之間的連線（拇指 0-4、食指 0-5..8、中指 5-9..12、無名指 9-13..16、小指 13-17..20、掌緣 0-17）
+const HAND_DEBUG_CONNECTIONS: [(usize, usize); 21] = [
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (0, 5),
+    (5, 6),
+    (6, 7),
+    (7, 8),
+    (5, 9),
+    (9, 10),
+    (10, 11),
+    (11, 12),
+    (9, 13),
+    (13, 14),
+    (14, 15),
+    (15, 16),
+    (13, 17),
+    (17, 18),
+    (18, 19),
+    (19, 20),
+    (0, 17),
+];
+
+/// 從共享狀態讀取手部偵測診斷資料並疊加繪製 ROI 裁切框、21 點關鍵點與即時手勢分數
+/// （僅於預覽畫布疊加，絕不影響對外串流畫面）
+fn draw_hand_debug_overlay_from_shared(
+    shared: &Arc<Mutex<SharedState>>,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+) {
+    // 未開啟診斷層或尚無手部資料時直接返回（不配置任何記憶體）
+    let frame = match shared.lock() {
+        Ok(st) if st.hand_debug_overlay => st.hand_debug.clone(),
+        _ => None,
+    };
+    let Some(frame) = frame else {
+        return;
+    };
+
+    // 640×480 影像像素 → 預覽畫布矩形的座標映射
+    let map = |p: (f32, f32)| -> egui::Pos2 {
+        egui::pos2(
+            rect.left() + rect.width() * (p.0 / COLOR_WIDTH as f32),
+            rect.top() + rect.height() * (p.1 / COLOR_HEIGHT as f32),
+        )
+    };
+
+    // 依左（青藍）／右（紅橙）分別繪製診斷資訊
+    for (side, color) in [
+        (frame.left.as_ref(), (56, 189, 248u8)),
+        (frame.right.as_ref(), (248, 114, 82u8)),
+    ] {
+        let Some(s) = side else { continue };
+        let rgba = |a: u8| egui::Color32::from_rgba_unmultiplied(color.0, color.1, color.2, a);
+
+        // 1. ROI 裁切框（推論實際取樣範圍）
+        if let Some((center, size)) = s.roi {
+            let roi_rect = egui::Rect::from_center_size(map(center), egui::vec2(size, size));
+            painter.rect_stroke(
+                roi_rect,
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(1.5_f32, rgba(170)),
+                egui::StrokeKind::Inside,
+            );
+            // ROI 標籤（左上角）
+            painter.text(
+                roi_rect.left_top() + egui::vec2(3.0, 1.0),
+                egui::Align2::LEFT_TOP,
+                format!("ROI {:.0}px", size),
+                egui::FontId::proportional(11.0),
+                rgba(210),
+            );
+        }
+
+        // 2. 21 點關鍵點與骨架連線
+        for (a, b) in HAND_DEBUG_CONNECTIONS {
+            if let (Some(pa), Some(pb)) = (s.landmarks.get(a), s.landmarks.get(b)) {
+                painter.line_segment(
+                    [map(*pa), map(*pb)],
+                    egui::Stroke::new(1.6_f32, rgba(140)),
+                );
+            }
+        }
+        for (i, p) in s.landmarks.iter().enumerate() {
+            // 掌心（landmark 9）加大顯示，對應九宮格實際採用的座標
+            let r = if i == 9 { 5.0 } else { 3.0 };
+            painter.circle_filled(map(*p), r, rgba(if i == 9 { 235 } else { 190 }));
+            if i == 9 {
+                painter.circle_stroke(
+                    map(*p),
+                    7.0,
+                    egui::Stroke::new(1.4_f32, rgba(255)),
+                );
+            }
+        }
+
+        // 3. 即時手勢／分數標籤（放在 ROI 框上方，避免遮住手掌）
+        if !s.label.is_empty() {
+            if let Some((center, size)) = s.roi {
+                let top = egui::pos2(
+                    (map(center).x - size * 0.5).clamp(rect.left() + 2.0, rect.right() - 160.0),
+                    (map(center).y - size * 0.5 - 16.0).clamp(rect.top() + 2.0, rect.bottom()),
+                );
+                painter.text(
+                    top,
+                    egui::Align2::LEFT_TOP,
+                    &s.label,
+                    egui::FontId::proportional(11.5),
+                    rgba(245),
+                );
+            }
         }
     }
 }

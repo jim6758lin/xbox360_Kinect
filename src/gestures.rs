@@ -335,6 +335,46 @@ fn vec3_dist(a: Vector4, b: Vector4) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
+/// 九宮格格線滯回距離（像素）：座標必須深入新格子至少此距離才允許換格
+const GRID_CELL_HYSTERESIS_PX: f32 = 8.0;
+
+/// 以格線滯回更新單手的「黏著」格號：手離開畫面回傳 `None`；
+/// 座標必須深入新格子至少 `GRID_CELL_HYSTERESIS_PX` 才換格，
+/// 避免手在格線附近抖動時反覆重置停留計時而永遠湊不到觸發秒數
+fn sticky_grid_cell(px: Option<(f32, f32)>, prev: Option<u8>) -> Option<u8> {
+    let p = px?;
+    let col = ((p.0 / VCAM_WIDTH as f32) * 3.0).floor().clamp(0.0, 2.0) as u8;
+    let row = ((p.1 / VCAM_HEIGHT as f32) * 3.0).floor().clamp(0.0, 2.0) as u8;
+    let raw = row * 3 + col + 1;
+    match prev {
+        None => Some(raw),
+        Some(prev_cell) if prev_cell == raw => Some(raw),
+        Some(prev_cell) => {
+            if cell_deep_enough(p, prev_cell, raw, GRID_CELL_HYSTERESIS_PX) {
+                Some(raw)
+            } else {
+                Some(prev_cell)
+            }
+        }
+    }
+}
+
+/// 座標是否已深入目標格子至少 `margin` px（僅檢視與原格子不同的軸，
+/// 因此貼近畫面邊緣的格子仍可正常進入）
+fn cell_deep_enough(p: (f32, f32), from: u8, to: u8, margin: f32) -> bool {
+    let cell_w = VCAM_WIDTH as f32 / 3.0;
+    let cell_h = VCAM_HEIGHT as f32 / 3.0;
+    let col = ((to - 1) % 3) as i32;
+    let row = ((to - 1) / 3) as i32;
+    let same_col = col == ((from - 1) % 3) as i32;
+    let same_row = row == ((from - 1) / 3) as i32;
+    let x0 = col as f32 * cell_w;
+    let y0 = row as f32 * cell_h;
+    let ok_x = same_col || (p.0 >= x0 + margin && p.0 < x0 + cell_w - margin);
+    let ok_y = same_row || (p.1 >= y0 + margin && p.1 < y0 + cell_h - margin);
+    ok_x && ok_y
+}
+
 /// 更新需持續維持的動作計時器（允許 250ms 內短暫骨架抖動或遮擋不重置計時）
 fn check_hold_with_grace(
     condition: bool,
@@ -483,6 +523,9 @@ pub struct GestureRecognizer {
     grid_last_seen: Vec<Instant>,
     grid_last_fired: Vec<Instant>,
     grid_global_cooldown_until: Instant,
+    // 左／右手「黏著」格號（座標需越過格線滯回距離才允許換格，避免邊界抖動吃掉停留計時）
+    grid_cell_left: Option<u8>,
+    grid_cell_right: Option<u8>,
 }
 
 /// 單手水平揮手追蹤狀態
@@ -581,6 +624,8 @@ impl GestureRecognizer {
             grid_last_seen: Vec::new(),
             grid_last_fired: Vec::new(),
             grid_global_cooldown_until: past,
+            grid_cell_left: None,
+            grid_cell_right: None,
         }
     }
 
@@ -870,6 +915,12 @@ impl GestureRecognizer {
             self.grid_last_fired.resize(len, now - Duration::from_secs(10));
         }
 
+        // 先以格線滯回更新左右手「黏著」格號（與冷卻無關，維持連續追蹤）
+        self.grid_cell_left = sticky_grid_cell(left_px, self.grid_cell_left);
+        self.grid_cell_right = sticky_grid_cell(right_px, self.grid_cell_right);
+        let left_cell = self.grid_cell_left;
+        let right_cell = self.grid_cell_right;
+
         // 若正處於全域互斥冷卻期間（1.5 秒內），暫停累積並略過所有九宮格規則
         if now < self.grid_global_cooldown_until {
             for s in &mut self.grid_hold_since {
@@ -877,14 +928,6 @@ impl GestureRecognizer {
             }
             return fired;
         }
-
-        let to_cell = |px: (f32, f32)| -> u8 {
-            let col = ((px.0 / VCAM_WIDTH as f32) * 3.0).floor().clamp(0.0, 2.0) as u8;
-            let row = ((px.1 / VCAM_HEIGHT as f32) * 3.0).floor().clamp(0.0, 2.0) as u8;
-            row * 3 + col + 1
-        };
-        let left_cell = left_px.map(to_cell);
-        let right_cell = right_px.map(to_cell);
 
         // 計算規則條件嚴格度分數：雙手同時條件優先於單手／排除條件
         let rule_specificity = |rule: &GridZoneRule| -> u8 {
@@ -2827,5 +2870,30 @@ mod tests {
             Some(&mask),
         );
         assert_eq!(frame.len(), VCAM_WIDTH * VCAM_HEIGHT * 4);
+    }
+
+    /// 驗證九宮格格線滯回：手在格線附近抖動時不換格，真正深入新格子才切換（第 2 層第 8 項）
+    #[test]
+    fn test_sticky_grid_cell_hysteresis() {
+        // 手首次出現於格 1（左上）→ 直接採用原始格號
+        assert_eq!(sticky_grid_cell(Some((100.0, 80.0)), None), Some(1));
+
+        // 剛越過格線僅 3px（小於 8px 滯回距離）→ 維持原格 1，避免抖動重置停留計時
+        assert_eq!(
+            sticky_grid_cell(Some((216.0, 80.0)), Some(1)),
+            Some(1),
+            "剛越過格線時應維持原格"
+        );
+
+        // 深入新格子（x ≥ 213.33 + 8）→ 才真正切換到格 2
+        assert_eq!(sticky_grid_cell(Some((230.0, 80.0)), Some(1)), Some(2));
+
+        // 垂直方向同理：由格 2 往下越過 y=160 僅 4px 仍維持格 2
+        assert_eq!(sticky_grid_cell(Some((300.0, 164.0)), Some(2)), Some(2));
+        // 超過滯回距離才切換到正下方的格 5
+        assert_eq!(sticky_grid_cell(Some((300.0, 180.0)), Some(2)), Some(5));
+
+        // 手離開畫面 → 回傳 None（不保留舊格號）
+        assert_eq!(sticky_grid_cell(None, Some(5)), None);
     }
 }
