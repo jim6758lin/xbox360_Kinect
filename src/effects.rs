@@ -218,7 +218,8 @@ impl EffectsProcessor {
             }
         }
 
-        // 2. 套用時間穩定死區 (Deadzone) 與自適應 EMA：微小抖動直接鎖定凍結，大幅動作才快速跟隨
+        // 2. 套用時間穩定死區 (Deadzone) 與不對稱自適應 EMA：
+        //    靜止邊緣凍結防閃爍；新前景快速進入（curr > prev 且幅度大）立即高比例跟上，避免快速揮手變半透明
         match self.depth_mask.as_mut() {
             Some(buf) => {
                 for (prev, &curr) in buf.iter_mut().zip(self.mask_blur_tmp.iter()) {
@@ -227,7 +228,13 @@ impl EffectsProcessor {
                         // 死區內保持原值，徹底消除靜止邊緣閃爍
                         continue;
                     }
-                    let alpha = if diff > 85 { 0.58 } else { 0.28 };
+                    let alpha = if curr > *prev && diff > 110 {
+                        0.96
+                    } else if diff > 85 {
+                        0.58
+                    } else {
+                        0.28
+                    };
                     *prev = (*prev as f32 * (1.0 - alpha) + curr as f32 * alpha)
                         .round()
                         .clamp(0.0, 255.0) as u8;
@@ -978,6 +985,15 @@ mod tests {
         proc.set_depth_mask(&depth_mask);
         settings.use_kinect_depth_bg = true;
         proc.process_in_place(&mut frame, &settings, 2);
+
+        // 測試快速進場（0 -> 255 應於單幀內達到 >= 240，避免快速揮手變半透明）
+        let mut fg_proc = EffectsProcessor::new();
+        let bg_mask = vec![0u8; VCAM_WIDTH * VCAM_HEIGHT];
+        fg_proc.set_depth_mask(&bg_mask);
+        let hand_mask = vec![255u8; VCAM_WIDTH * VCAM_HEIGHT];
+        fg_proc.set_depth_mask(&hand_mask);
+        let center_idx = (VCAM_HEIGHT / 2) * VCAM_WIDTH + (VCAM_WIDTH / 2);
+        assert!(fg_proc.depth_mask.as_ref().unwrap()[center_idx] >= 240);
 
         // 測試六種風格濾鏡
         settings.virtual_bg = VirtualBgMode::Off;
