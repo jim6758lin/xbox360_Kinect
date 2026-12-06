@@ -1477,14 +1477,16 @@ fn spawn_capture_worker(
                         }
                     }
 
-                    // 一般 Webcam（或 Kinect 關閉硬體深度時）使用 ONNX AI 人像去背與 AI 2D 骨架追蹤
+                    // 一般 Webcam（或 Kinect 關閉硬體深度／近距離未鎖定深度玩家遮罩時）自動使用 ONNX AI 人像去背
                     let is_webcam = matches!(active_capture.as_ref(), Some(ActiveCapture::Webcam(_)));
-                    let using_hw_depth = !is_webcam
+                    let using_hw_depth = has_hw_fg_mask
+                        && !is_webcam
                         && effects.virtual_bg != VirtualBgMode::Off
                         && effects.use_kinect_depth_bg;
                     let mut has_fg_mask = has_hw_fg_mask;
                     if !using_hw_depth {
-                        let need_ai_bg = effects.virtual_bg != VirtualBgMode::Off && effects.use_ai_bg;
+                        let need_ai_bg = effects.virtual_bg != VirtualBgMode::Off
+                            && (effects.use_ai_bg || (!is_webcam && effects.use_kinect_depth_bg));
                         let need_aura_mask = !has_fg_mask
                             && (particles.has_active_flame_aura()
                                 || AvatarProcessor::needs_fg_mask(&avatar));
