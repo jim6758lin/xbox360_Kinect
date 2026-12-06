@@ -59,11 +59,16 @@ pub struct HandAnalysis {
     pub tip_to_wrist_px: [f32; 5],
     /// 拇指指尖 (4) 與食指指尖 (8) 相對掌心基準的距離比
     pub thumb_index_gap_ratio: f32,
-    /// 判斷出的靜態手指手勢名稱
+    /// 判斷出的靜態手指手勢名稱（原始單幀判斷，尚未套用滯回／多數決平滑）
     pub gesture_name: &'static str,
+    /// 握拳分數（0.0 ~ 1.0，越大越接近握拳；由五指彎曲度與指尖距離正規化而來）
+    pub fist_score: f32,
+    /// 張開手掌分數（0.0 ~ 1.0，越大越接近張開手掌）
+    pub open_score: f32,
     /// 實際手掌／拳頭中心（中指根部關鍵點 9）於 640×480 畫面中的像素座標
     pub palm_center_px: (f32, f32),
-    /// 實際偵測到的伸展手指指尖聚合座標（看不到手指時為 `None`，用於精準觸發與顯示 R/L 氣流）
+    /// 實際偵測到的伸展手指指尖聚合座標（看不到手指時為 `None`，僅供顯示用途；
+    /// 九宮格觸發請一律使用 `palm_center_px`，否則握拳時會沒有座標）
     pub finger_anchor_px: Option<(f32, f32)>,
 }
 
@@ -572,6 +577,9 @@ impl AiVisionEngine {
         let thumb_up = thumb_tip[1] < thumb_mcp[1] - 12.0 && thumb_tip[1] < pt(5)[1];
         let thumb_down = thumb_tip[1] > thumb_mcp[1] + 12.0 && thumb_tip[1] > pt(17)[1];
 
+        // 計算握拳／張開手掌連續分數（供滯回與多數決平滑使用），再以規則判斷原始手勢名稱
+        let (fist_score, open_score) =
+            compute_fist_open_scores(&finger_angles_deg, &tip_to_wrist_ratio);
         let gesture_name = classify_finger_gesture(
             &finger_angles_deg,
             &tip_to_wrist_ratio,
@@ -596,6 +604,8 @@ impl AiVisionEngine {
             tip_to_wrist_px,
             thumb_index_gap_ratio,
             gesture_name,
+            fist_score,
+            open_score,
             palm_center_px,
             finger_anchor_px,
         })
@@ -936,6 +946,123 @@ where
     None
 }
 
+/// 握拳手勢標準名稱（分類器與平滑器共用，避免字串比對不一致）
+const GESTURE_FIST: &str = "✊ 握拳 (Fist)";
+/// 張開手掌標準名稱
+const GESTURE_OPEN: &str = "🖐️ 張開手掌 (5)";
+/// 未分類（手指圖樣不足以判定任何具體手勢）
+const GESTURE_GENERIC: &str = "🖐️ 偵測到手部關節";
+
+/// 各手指「完全伸直」的參考門檻（關節角度與指尖／手腕距離比）
+const FINGER_EXT_ANGLE: [f32; 5] = [132.0, 135.0, 135.0, 135.0, 130.0];
+const FINGER_EXT_RATIO: [f32; 5] = [1.05, 1.45, 1.45, 1.38, 1.22];
+
+/// 握拳 → 允許切換成張開手掌的最低張開分數（進入門檻，高於退出門檻形成滯回）
+const OPEN_ENTER: f32 = 0.70;
+/// 張開手掌 → 允許放棄握拳狀態的最低張開分數（低於此值代表已鬆開）
+const OPEN_EXIT: f32 = 0.50;
+/// 張開手掌 → 允許切換成握拳的最低握拳分數
+const FIST_ENTER: f32 = 0.70;
+/// 握拳 → 允許放棄握拳狀態的最低握拳分數（比讚等手勢的握拳分數約 0.5，故設 0.60）
+const FIST_EXIT: f32 = 0.60;
+/// 平滑視窗長度（近 N 幀）
+const SMOOTH_WINDOW: usize = 5;
+/// 多數決門檻（近 N 幀中至少 M 幀一致才切換狀態）
+const SMOOTH_MAJORITY: usize = 3;
+
+/// 計算單指伸展分數（0 = 完全握攏、1 = 完全伸直），
+/// 以關節角度與指尖距離雙門檻線性內插，取代原本的鋒利單點邊界
+fn finger_extended_score(angle: f32, ratio: f32, ref_angle: f32, ref_ratio: f32) -> f32 {
+    // 角度：比參考角度再彎 40° 以下算 0、達到參考角度算 1
+    let a = ((angle - (ref_angle - 40.0)) / 40.0).clamp(0.0, 1.0);
+    // 距離比：低於參考值 85% 算 0、達到參考值算 1
+    let r = ((ratio - ref_ratio * 0.85) / (ref_ratio * 0.15)).clamp(0.0, 1.0);
+    a * r
+}
+
+/// 計算整體「握拳」與「張開手掌」連續分數（皆為 0.0 ~ 1.0）
+pub fn compute_fist_open_scores(angles: &[f32; 5], ratios: &[f32; 5]) -> (f32, f32) {
+    let mut ext = [0.0f32; 5];
+    for i in 0..5 {
+        ext[i] = finger_extended_score(angles[i], ratios[i], FINGER_EXT_ANGLE[i], FINGER_EXT_RATIO[i]);
+    }
+    // 四指平均伸展度（食／中／無名／小指）
+    let main_ext = (ext[1] + ext[2] + ext[3] + ext[4]) * 0.25;
+    // 張開手掌：四指為主（0.7）＋ 拇指加分（0.3）
+    let open = (main_ext * 0.7 + ext[0] * 0.3).clamp(0.0, 1.0);
+    // 握拳：四指皆未伸展，且拇指未明顯伸出（拇指伸出時降權，避免比讚被誤判成握拳）
+    let fist = ((1.0 - main_ext) * (1.0 - ext[0] * 0.5)).clamp(0.0, 1.0);
+    (fist, open)
+}
+
+/// 手部手勢時間平滑器（握拳 ↔ 張開手掌滯回 + 近 5 幀多數決）
+///
+/// 每隻手各持有一份，避免左右手判斷結果互相覆蓋；
+/// 目的是消除單幀閾值抖動造成的「握拳／張開手掌／未分類」來回跳動。
+#[derive(Debug, Clone)]
+pub struct HandGestureSmoother {
+    /// 最近 N 次「候選」手勢（環形緩衝）
+    ring: [Option<&'static str>; SMOOTH_WINDOW],
+    /// 環形緩衝下一筆寫入位置
+    next: usize,
+    /// 目前對外輸出的穩定手勢
+    stable: &'static str,
+}
+
+impl HandGestureSmoother {
+    /// 建立新的平滑器（初始輸出為「未分類」）
+    pub fn new() -> Self {
+        Self {
+            ring: [None; SMOOTH_WINDOW],
+            next: 0,
+            stable: GESTURE_GENERIC,
+        }
+    }
+
+    /// 送入本幀原始手勢與握拳／張開掌分數，回傳經「滯回 + 近幀多數決」後的穩定手勢
+    pub fn push(&mut self, raw: &'static str, fist: f32, open: f32) -> &'static str {
+        // 1. 滯回：握拳 ↔ 張開手掌互跳時需要分數背書；其他具體手勢（👍✌️👌…）分類器
+        //    已要求手指圖樣具特色，直接採信；分類器回傳「未分類」時才依分數維持舊狀態
+        let cand = match self.stable {
+            GESTURE_FIST => match raw {
+                // 張開手掌需明確張開（達到進入門檻）才放行，否則視為半握灰區
+                GESTURE_OPEN if open < OPEN_ENTER => GESTURE_FIST,
+                // 分類器說未分類且仍握緊 → 續維持握拳
+                GESTURE_GENERIC if fist >= FIST_EXIT => GESTURE_FIST,
+                _ => raw,
+            },
+            GESTURE_OPEN => match raw {
+                // 握拳需明確握緊才放行，否則視為半開灰區
+                GESTURE_FIST if fist < FIST_ENTER => GESTURE_OPEN,
+                // 分類器說未分類且仍張開 → 續維持張開手掌
+                GESTURE_GENERIC if open >= OPEN_EXIT => GESTURE_OPEN,
+                _ => raw,
+            },
+            _ => raw,
+        };
+
+        // 2. 近幀多數決：候選必須在最近 N 幀出現達 M 次才真正切換穩定狀態；
+        //    從「未分類」起步時立即採信，避免起步多等 2 幀造成延遲感
+        self.ring[self.next] = Some(cand);
+        self.next = (self.next + 1) % SMOOTH_WINDOW;
+        let votes = self
+            .ring
+            .iter()
+            .filter(|g| g.is_some_and(|g| g == cand))
+            .count();
+        if votes >= SMOOTH_MAJORITY || self.stable == GESTURE_GENERIC {
+            self.stable = cand;
+        }
+        self.stable
+    }
+}
+
+impl Default for HandGestureSmoother {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 依據 5 指關節彎曲角與指尖到手腕距離判斷靜態手勢
 fn classify_finger_gesture(
     angles: &[f32; 5],
@@ -962,10 +1089,10 @@ fn classify_finger_gesture(
         }
     }
     if !thumb_ext && !index_ext && !middle_ext && !ring_ext && !pinky_ext {
-        return "✊ 握拳 (Fist)";
+        return GESTURE_FIST;
     }
     if thumb_ext && index_ext && middle_ext && ring_ext && pinky_ext {
-        return "🖐️ 張開手掌 (5)";
+        return GESTURE_OPEN;
     }
     if index_ext && middle_ext && !ring_ext && !pinky_ext && !thumb_ext {
         return "✌️ 剪刀手 / 勝利 (2)";
@@ -988,7 +1115,7 @@ fn classify_finger_gesture(
     if index_ext && middle_ext && ring_ext && pinky_ext && !thumb_ext {
         return "4️⃣ 數字 4";
     }
-    "🖐️ 偵測到手部關節"
+    GESTURE_GENERIC
 }
 
 /// 驗證 21 點手部模型輸出的手腕／掌心幾何是否合理，防止模型誤將手肘或前臂衣袖當成手掌
@@ -1002,14 +1129,18 @@ fn is_valid_palm_geometry(
         ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
     };
 
-    // 掌心到手腕的像素距離必須落在合理人手範圍內
+    // 掌長必須落在合理人手範圍內（下限防誤抓前臂、上限防模型崩潰；
+    // 上限放寬至 240px，讓手靠近鏡頭時的大手掌不再被整筆拒絕）
     let palm_len_px = hypot(palm_center_px, wrist_px);
-    if !(12.0..=95.0).contains(&palm_len_px) {
+    if !(12.0..=240.0).contains(&palm_len_px) {
         return false;
     }
 
-    // 偵測到的手腕／掌心不能飄離骨架手腕過遠
-    if hypot(wrist_px, hand_px) > 72.0 && hypot(palm_center_px, hand_px) > 84.0 {
+    // 偵測到的手腕／掌心不能飄離骨架手腕過遠（門檻隨手部尺度放大，
+    // 近距離手掌像素位移較大時不會被誤拒，遠距離仍維持原本的嚴格度）
+    let drift_limit = (palm_len_px * 3.5).clamp(84.0, 260.0);
+    if hypot(wrist_px, hand_px) > drift_limit && hypot(palm_center_px, hand_px) > drift_limit * 1.15
+    {
         return false;
     }
 
@@ -1095,9 +1226,61 @@ mod tests {
         assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 290.0), (300.0, 265.0)));
         // 沿前臂倒退超過門檻應被拒絕
         assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 205.0), (300.0, 232.0)));
-        // 掌長過小（崩潰點）或過大應被拒絕
+        // 掌長過小（崩潰點）應被拒絕
         assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 200.0), (302.0, 195.0)));
-        assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 200.0), (300.0, 90.0)));
+        // 掌長超過人手上限（模型崩潰，例如 300px）應被拒絕
+        assert!(!is_valid_palm_geometry(hand_px, elbow_px, (300.0, 200.0), (300.0, -100.0)));
+        // 近距離大掌（掌長 180px）不再被絕對像素門檻誤拒
+        assert!(is_valid_palm_geometry(
+            (300.0, 300.0),
+            Some((300.0, 420.0)),
+            (300.0, 320.0),
+            (300.0, 140.0)
+        ));
+    }
+
+    #[test]
+    fn test_fist_open_scores_separate_fist_palm_and_thumbs_up() {
+        // 握拳：五指全彎、指尖貼近手腕
+        let (fist, open) =
+            compute_fist_open_scores(&[60.0, 55.0, 55.0, 55.0, 55.0], &[0.6, 0.8, 0.8, 0.8, 0.7]);
+        assert!(fist > 0.9, "握拳分數應高，實際 {fist}");
+        assert!(open < 0.2, "握拳的張開分數應低，實際 {open}");
+
+        // 張開手掌：五指伸直、指尖遠離手腕
+        let (fist2, open2) = compute_fist_open_scores(
+            &[150.0, 165.0, 168.0, 165.0, 160.0],
+            &[1.3, 1.9, 2.0, 1.9, 1.7],
+        );
+        assert!(open2 > 0.85, "張開分數應高，實際 {open2}");
+        assert!(fist2 < 0.3, "張開手掌的握拳分數應低，實際 {fist2}");
+
+        // 比讚（拇指伸出、四指握攏）的握拳分數必須低於放行門檻，才不會誤判成握拳
+        let (fist3, _) =
+            compute_fist_open_scores(&[150.0, 70.0, 65.0, 65.0, 65.0], &[1.3, 0.9, 0.9, 0.9, 0.8]);
+        assert!(fist3 < 0.6, "比讚不應判成握拳，實際 {fist3}");
+    }
+
+    #[test]
+    fn test_hand_gesture_smoother_rejects_single_frame_flicker() {
+        let mut s = HandGestureSmoother::new();
+
+        // 連續 3 幀穩定握拳後應輸出握拳
+        assert_eq!(s.push(GESTURE_FIST, 0.95, 0.05), GESTURE_FIST);
+        assert_eq!(s.push(GESTURE_FIST, 0.95, 0.05), GESTURE_FIST);
+        assert_eq!(s.push(GESTURE_FIST, 0.95, 0.05), GESTURE_FIST);
+
+        // 單幀誤判成張開手掌（分數僅在灰區）不得立即切換
+        assert_eq!(s.push(GESTURE_OPEN, 0.55, 0.62), GESTURE_FIST);
+
+        // 連續 3 幀明確張開才切換（第 5、6 幀累積票數，第 7 幀達標）
+        assert_eq!(s.push(GESTURE_OPEN, 0.10, 0.95), GESTURE_FIST);
+        assert_eq!(s.push(GESTURE_OPEN, 0.10, 0.95), GESTURE_FIST);
+        assert_eq!(s.push(GESTURE_OPEN, 0.10, 0.95), GESTURE_OPEN);
+
+        // 進入張開狀態後，單幀握拳誤判（握拳分數未達進入門檻）仍維持張開
+        assert_eq!(s.push(GESTURE_FIST, 0.65, 0.55), GESTURE_OPEN);
+        assert_eq!(s.push(GESTURE_GENERIC, 0.10, 0.92), GESTURE_OPEN);
     }
 
     #[test]

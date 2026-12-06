@@ -474,6 +474,58 @@ fn discover_sources(kinect_runtime: Option<&KinectRuntime>) -> Vec<VideoSourceOp
     sources
 }
 
+/// 單一手指的掌心座標追蹤狀態（EMA 平滑 + 短暫失效沿用，避免座標閃爍與格子跳動）
+#[derive(Default)]
+struct PalmTracker {
+    /// 目前平滑後的掌心座標
+    ema: Option<(f32, f32)>,
+    /// 最近一次成功取得掌心座標的時間（供短暫失效沿用）
+    last_ok: Option<Instant>,
+}
+
+impl PalmTracker {
+    /// 更新掌心座標：成功時以 EMA（α = 0.30）平滑；失敗時於 400ms 內沿用上一筆，
+    /// 超過 400ms 才判定手已離開畫面（避免推論抖動導致九宮格座標瞬間消失）
+    fn update(&mut self, raw: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        const EMA_ALPHA: f32 = 0.30;
+        const HOLD: Duration = Duration::from_millis(400);
+        match raw {
+            Some(p) => {
+                self.ema = Some(match self.ema {
+                    Some(prev) => (
+                        prev.0 + (p.0 - prev.0) * EMA_ALPHA,
+                        prev.1 + (p.1 - prev.1) * EMA_ALPHA,
+                    ),
+                    None => p,
+                });
+                self.last_ok = Some(Instant::now());
+                self.ema
+            }
+            None => {
+                if let (Some(prev), Some(t)) = (self.ema, self.last_ok) {
+                    if t.elapsed() < HOLD {
+                        return Some(prev);
+                    }
+                }
+                self.ema = None;
+                self.last_ok = None;
+                None
+            }
+        }
+    }
+}
+
+/// 左／右手各自的手勢平滑器、掌心追蹤與最新分析結果（避免右手結果覆蓋左手）
+#[derive(Default)]
+struct HandSideState {
+    /// 手勢名稱滯回 + 近幀多數決平滑器
+    smoother: kinect_tilt::ai_vision::HandGestureSmoother,
+    /// 掌心座標 EMA 平滑與短暫失效沿用
+    palm: PalmTracker,
+    /// 最近一幀的手部分析結果
+    analysis: Option<HandAnalysis>,
+}
+
 /// 以 21 點手部模型獨立驗證左右手掌心座標（支援單手出現、另一手離場或未入鏡的狀況）
 #[allow(clippy::too_many_arguments)]
 fn evaluate_verified_palms(
@@ -484,49 +536,71 @@ fn evaluate_verified_palms(
     le_px: Option<(f32, f32)>,
     rh_px: Option<(f32, f32)>,
     re_px: Option<(f32, f32)>,
-    verified_left_palm: &mut Option<(f32, f32)>,
-    verified_right_palm: &mut Option<(f32, f32)>,
-    last_verified_left_at: &mut Instant,
-    last_verified_right_at: &mut Instant,
-    latest_hand_analysis: &mut Option<HandAnalysis>,
+    left: &mut HandSideState,
+    right: &mut HandSideState,
 ) -> Option<(Option<(f32, f32)>, Option<(f32, f32)>)> {
     if !ai_engine.has_hand_landmarks() {
-        *verified_left_palm = None;
-        *verified_right_palm = None;
-        *latest_hand_analysis = None;
+        left.analysis = None;
+        right.analysis = None;
+        left.palm = PalmTracker::default();
+        right.palm = PalmTracker::default();
         return None;
     }
 
     if frame_seq_counter % 2 == 0 {
-        let now_hand = Instant::now();
-        let right_ha = rh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, re_px));
-        let left_ha = lh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, le_px));
-
-        if let Some(finger_px) = right_ha.as_ref().and_then(|ha| ha.finger_anchor_px) {
-            *verified_right_palm = Some(finger_px);
-            *last_verified_right_at = now_hand;
+        // 偶數幀執行左右手 21 點推論（各自獨立，互不覆蓋）
+        if let Some(mut ha) = rh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, re_px)) {
+            // 套用滯回 + 近 5 幀多數決，消除「握拳／張開手掌／未分類」單幀抖動
+            ha.gesture_name = right
+                .smoother
+                .push(ha.gesture_name, ha.fist_score, ha.open_score);
+            right.analysis = Some(ha);
         } else {
-            *verified_right_palm = None;
+            right.analysis = None;
         }
-
-        if let Some(finger_px) = left_ha.as_ref().and_then(|ha| ha.finger_anchor_px) {
-            *verified_left_palm = Some(finger_px);
-            *last_verified_left_at = now_hand;
+        if let Some(mut ha) = lh_px.and_then(|h| ai_engine.analyze_hand_roi(rgba, h, le_px)) {
+            ha.gesture_name = left
+                .smoother
+                .push(ha.gesture_name, ha.fist_score, ha.open_score);
+            left.analysis = Some(ha);
         } else {
-            *verified_left_palm = None;
+            left.analysis = None;
         }
-
-        *latest_hand_analysis = right_ha.or(left_ha);
     } else {
+        // 奇數幀沿用上一幀推論結果；骨架手腕離場時才清除該手
         if rh_px.is_none() {
-            *verified_right_palm = None;
+            right.analysis = None;
         }
         if lh_px.is_none() {
-            *verified_left_palm = None;
+            left.analysis = None;
         }
     }
 
-    Some((*verified_left_palm, *verified_right_palm))
+    // 九宮格座標一律採用掌心（中指根部 landmark 9）：
+    // 握拳時指尖錨點會是 None，若改用指尖座標將導致拳頭進不了格子
+    let left_palm = left.analysis.as_ref().map(|ha| ha.palm_center_px);
+    let right_palm = right.analysis.as_ref().map(|ha| ha.palm_center_px);
+    let lv = left.palm.update(left_palm);
+    let rv = right.palm.update(right_palm);
+    Some((lv, rv))
+}
+
+/// 格式化單一手的手勢即時狀態列（含握拳／張開掌分數，便於現場調整判定門檻）
+fn format_hand_status(ha: &HandAnalysis, side: &str, base: &str) -> String {
+    let a = &ha.finger_angles_deg;
+    let r = &ha.tip_to_wrist_ratio;
+    let p = &ha.tip_to_wrist_px;
+    format!(
+        "{}手 {} ({:.0}%) 握:{:.2} 開:{:.2} ｜ {} ｜ 彎曲角(拇/食/中/無/小): {:.0}°/{:.0}°/{:.0}°/{:.0}°/{:.0}° ｜ 指尖→腕距: {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px)",
+        side,
+        ha.gesture_name,
+        ha.confidence * 100.0,
+        ha.fist_score,
+        ha.open_score,
+        base,
+        a[0], a[1], a[2], a[3], a[4],
+        r[0], p[0], r[1], p[1], r[2], p[2], r[3], p[3], r[4], p[4]
+    )
 }
 
 /// 統一派發已觸發的手勢／格子規則動作並寫入事件紀錄
@@ -636,7 +710,11 @@ fn update_partial_hand_tracking_and_triggers(
     latest_head_x: f32,
     skeleton_overlay: &mut SkeletonOverlayInput,
 ) {
-    let (left_palm_px, right_palm_px) = verified_palms.unwrap_or((lh_px, rh_px));
+    // 模型驗證後的掌心優先；單手暫時失效時個別退回骨架手腕座標，避免另一手跟著失效
+    let (left_palm_px, right_palm_px) = match verified_palms {
+        Some((lp, rp)) => (lp.or(lh_px), rp.or(rh_px)),
+        None => (lh_px, rh_px),
+    };
     *skeleton_overlay = SkeletonOverlayInput {
         right_hand_px: rh_px,
         right_elbow_px: re_px,
@@ -690,9 +768,13 @@ fn update_skeleton_tracking_and_triggers(
     let rh_px = project_joint_to_color_px(skel.hand_right, mirror);
     let re_px = project_joint_to_color_px(skel.elbow_right, mirror);
     let lh_px = project_joint_to_color_px(skel.hand_left, mirror);
-    // 若已透過 21 點手部模型確認真實手掌／拳頭，優先採用模型驗證後的掌心座標（避免小手臂誤判）
+    // 若已透過 21 點手部模型確認真實手掌／拳頭，優先採用模型驗證後的掌心座標（避免小手臂誤判）；
+    // 該手模型暫時失效時，單獨退回骨架外推掌心，不讓另一隻手也跟著失去座標
     let (left_palm_px, right_palm_px) = match verified_palms {
-        Some((lp, rp)) => (lp, rp),
+        Some((lp, rp)) => (
+            lp.or_else(|| project_palm_to_color_px(skel.hand_left, skel.elbow_left, mirror)),
+            rp.or_else(|| project_palm_to_color_px(skel.hand_right, skel.elbow_right, mirror)),
+        ),
         None => (
             project_palm_to_color_px(skel.hand_left, skel.elbow_left, mirror),
             project_palm_to_color_px(skel.hand_right, skel.elbow_right, mirror),
@@ -816,10 +898,6 @@ fn spawn_capture_worker(
         let mut ai_engine = AiVisionEngine::load_default();
         let mut latest_ai_skeleton: Option<SkeletonSnapshot> = None;
         let mut latest_kinect_avatar_pose = AvatarPoseInput::default();
-        let mut verified_left_palm: Option<(f32, f32)> = None;
-        let mut verified_right_palm: Option<(f32, f32)> = None;
-        let mut last_verified_left_at = Instant::now() - Duration::from_secs(5);
-        let mut last_verified_right_at = Instant::now() - Duration::from_secs(5);
 
         // 探索所有攝影機並自動連線第一個可用來源
         let sources = discover_sources(kinect_runtime.as_ref());
@@ -852,12 +930,15 @@ fn spawn_capture_worker(
         let mut skeleton_overlay = SkeletonOverlayInput::default();
         let mut latest_head_x: f32 = 320.0;
         let mut latest_arm_pose: Option<ArmPoseAnalysis> = None;
-        let mut latest_hand_analysis: Option<HandAnalysis> = None;
+        // 左／右手各自的手勢平滑、掌心追蹤與最新分析（避免右手結果覆蓋左手）
+        let mut left_hand = HandSideState::default();
+        let mut right_hand = HandSideState::default();
         let mut last_logged_arm_pose = String::new();
         let mut last_arm_log_at = Instant::now() - Duration::from_secs(10);
         let mut last_grid_cells: (Option<usize>, Option<usize>) = (None, None);
-        let mut last_logged_finger_gesture = String::new();
-        let mut last_finger_log_at = Instant::now() - Duration::from_secs(10);
+        // 左／右手各自記錄最近已輸出 LOG 的手勢名稱與時間（避免雙手交替時刷屏）
+        let mut last_logged_finger_gesture = (String::new(), String::new());
+        let mut last_finger_log_at = (Instant::now() - Duration::from_secs(10), Instant::now() - Duration::from_secs(10));
         let mut latest_face_expr: Option<kinect_tilt::ai_vision::FaceExpressionAnalysis> = None;
 
         loop {
@@ -1223,11 +1304,8 @@ fn spawn_capture_worker(
                                     le_px,
                                     rh_px,
                                     re_px,
-                                    &mut verified_left_palm,
-                                    &mut verified_right_palm,
-                                    &mut last_verified_left_at,
-                                    &mut last_verified_right_at,
-                                    &mut latest_hand_analysis,
+                                    &mut left_hand,
+                                    &mut right_hand,
                                 );
                                 update_skeleton_tracking_and_triggers(
                                     skel,
@@ -1255,11 +1333,8 @@ fn spawn_capture_worker(
                                     pose.elbow_left_px,
                                     pose.hand_right_px,
                                     pose.elbow_right_px,
-                                    &mut verified_left_palm,
-                                    &mut verified_right_palm,
-                                    &mut last_verified_left_at,
-                                    &mut last_verified_right_at,
-                                    &mut latest_hand_analysis,
+                                    &mut left_hand,
+                                    &mut right_hand,
                                 );
                                 update_partial_hand_tracking_and_triggers(
                                     pose.hand_left_px,
@@ -1280,9 +1355,9 @@ fn spawn_capture_worker(
                         } else {
                             latest_ai_skeleton = None;
                             latest_arm_pose = None;
-                            latest_hand_analysis = None;
-                            verified_left_palm = None;
-                            verified_right_palm = None;
+                            // 手勢與虛擬角色皆未開啟時，清空左右手分析與掌心追蹤狀態
+                            left_hand = HandSideState::default();
+                            right_hand = HandSideState::default();
                             skeleton_overlay = SkeletonOverlayInput::default();
                             // 即使手勢與虛擬角色皆未開啟，仍於偶數幀估測頭部座標以維持即時臉部表情辨識
                             if frame_seq_counter % 2 == 0
@@ -1330,7 +1405,12 @@ fn spawn_capture_worker(
                             // Kinect 硬體模式亦採用全域逐關節 2D 投影座標
                             latest_kinect_avatar_pose
                         };
-                        let hand_gest = latest_hand_analysis.as_ref().map(|h| h.gesture_name);
+                        // 優先採用右手手勢，右手未偵測時改用左手（兩手狀態各自獨立維護）
+                        let hand_gest = right_hand
+                            .analysis
+                            .as_ref()
+                            .or(left_hand.analysis.as_ref())
+                            .map(|h| h.gesture_name);
                         let bg_ref = if effects.virtual_bg == VirtualBgMode::BokehBlur {
                             processor.active_bg_rgba(VirtualBgMode::Off)
                         } else {
@@ -1480,33 +1560,39 @@ fn spawn_capture_worker(
                             }
                             None => format!("身體骨架: 未偵測 ｜ {}", cell_str),
                         };
-                        if let Some(ha) = latest_hand_analysis.as_ref() {
-                            let a = &ha.finger_angles_deg;
-                            let r = &ha.tip_to_wrist_ratio;
-                            let p = &ha.tip_to_wrist_px;
-                            let status = format!(
-                                "{} ({:.0}%) ｜ {} ｜ 彎曲角(拇/食/中/無/小): {:.0}°/{:.0}°/{:.0}°/{:.0}°/{:.0}° ｜ 指尖→腕距: {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px) / {:.2}x({:.0}px)",
-                                ha.gesture_name,
-                                ha.confidence * 100.0,
-                                elbow_str,
-                                a[0], a[1], a[2], a[3], a[4],
-                                r[0], p[0], r[1], p[1], r[2], p[2], r[3], p[3], r[4], p[4]
-                            );
-                            st.ai_gesture_live_status = status.clone();
-
+                        // 依左右手各自輸出手勢狀態列（兩手獨立，避免右手結果覆蓋左手）
+                        let mut hand_statuses: Vec<String> = Vec::new();
+                        if let Some(ha) = left_hand.analysis.as_ref() {
+                            let status = format_hand_status(ha, "左", &elbow_str);
+                            hand_statuses.push(status.clone());
                             let is_named = ha.gesture_name != "🖐️ 偵測到手部關節";
                             if is_named
-                                && (ha.gesture_name != last_logged_finger_gesture
-                                    || last_finger_log_at.elapsed() >= Duration::from_secs(2))
+                                && (ha.gesture_name != last_logged_finger_gesture.0
+                                    || last_finger_log_at.0.elapsed() >= Duration::from_secs(2))
                             {
-                                last_logged_finger_gesture = ha.gesture_name.to_string();
-                                last_finger_log_at = Instant::now();
-                                push_ai_log(&mut st, format!("【手指手勢】{}", status));
+                                last_logged_finger_gesture.0 = ha.gesture_name.to_string();
+                                last_finger_log_at.0 = Instant::now();
+                                push_ai_log(&mut st, format!("【左手指手勢】{}", status));
                             }
-                        } else {
-                            st.ai_gesture_live_status =
-                                format!("{} ｜ 手指關節: 等待手部進入畫面...", elbow_str);
                         }
+                        if let Some(ha) = right_hand.analysis.as_ref() {
+                            let status = format_hand_status(ha, "右", &elbow_str);
+                            hand_statuses.push(status.clone());
+                            let is_named = ha.gesture_name != "🖐️ 偵測到手部關節";
+                            if is_named
+                                && (ha.gesture_name != last_logged_finger_gesture.1
+                                    || last_finger_log_at.1.elapsed() >= Duration::from_secs(2))
+                            {
+                                last_logged_finger_gesture.1 = ha.gesture_name.to_string();
+                                last_finger_log_at.1 = Instant::now();
+                                push_ai_log(&mut st, format!("【右手指手勢】{}", status));
+                            }
+                        }
+                        st.ai_gesture_live_status = if hand_statuses.is_empty() {
+                            format!("{} ｜ 手指關節: 等待手部進入畫面...", elbow_str)
+                        } else {
+                            hand_statuses.join(" ｜ ")
+                        };
 
                         st.ai_face_expression = if let Some(fe) = latest_face_expr.as_ref() {
                             format!("🎭 {}", fe.expression_name)
